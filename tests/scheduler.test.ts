@@ -62,9 +62,9 @@ test('request duration is strictly under 360s, by metadata and by prepared asset
   const h = harness();
   await h.startNight();
   await h.fails('DURATION_REJECTED', h.alice, 'request.submit', { url: URLS.long });
-  assert.equal(h.snap(h.alice).quota?.used, 0, 'rejected submissions use no allowance');
+  assert.equal(h.snap(h.alice).requests.length, 0, 'rejected submissions enqueue nothing');
   assert.ok((await submit(h, h.alice, URLS.almost)).ok, '359.999s accepted');
-  // Metadata said < 360 but the validated prepared asset is longer: fail and refund.
+  // Metadata said < 360 but the validated prepared asset is longer: fail cleanly.
   h.source.add(URLS.r3, { title: 'Lying Metadata', durationSec: 200 });
   h.media.autoReady = false;
   await submit(h, h.bob, URLS.r3);
@@ -73,7 +73,6 @@ test('request duration is strictly under 360s, by metadata and by prepared asset
   await h.svc.reconcile();
   const bob = h.snap(h.bob);
   assert.equal(bob.requests.find((r) => r.mine)?.status, 'failed');
-  assert.equal(bob.quota?.used, 0, 'technical/validation failure after acceptance is refunded');
 });
 
 test('empty turn resets the period: empty 9:15 + submission 9:17 waits until 9:30', async () => {
@@ -185,7 +184,7 @@ test('short simulated period via policy override (production policy unchanged)',
   assert.equal(h.snap().schedule.phase, 'master');
 });
 
-test('preparing requests and invalid ready jobs never play; invalid jobs retry then fail and refund', async () => {
+test('preparing requests and invalid ready jobs never play; invalid jobs retry then fail', async () => {
   const h = harness();
   const p = await h.startNight([URLS.mix]);
   h.media.autoReady = false;
@@ -200,7 +199,7 @@ test('preparing requests and invalid ready jobs never play; invalid jobs retry t
   assert.equal(h.snap().nowPlaying?.title, 'Hour Mix');
   await h.fails('NOT_READY', h.admin, 'request.playNow', { entryId });
 
-  // Inject an invalid zero-byte ready job response; first attempt retries, second fails & refunds.
+  // Inject an invalid zero-byte ready job response; first attempt retries, second fails.
   const firstJobId = [...h.media.jobs.keys()][1]!;
   h.media.jobs.get(firstJobId)!.state = {
     status: 'ready',
@@ -219,6 +218,5 @@ test('preparing requests and invalid ready jobs never play; invalid jobs retry t
   await h.svc.reconcile();
   const after = h.snap(h.alice);
   assert.equal(after.requests.find((r) => r.id === entryId)?.status, 'failed');
-  assert.equal(after.quota?.used, 0);
   assert.equal(h.snap().schedule.phase, 'master');
 });

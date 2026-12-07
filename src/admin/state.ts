@@ -199,7 +199,7 @@ export function createAdminControls(
 ): ControlsHandle {
   const runner = new CommandRunner(async (type, payload, options) => {
     live.markOwn();
-    const response = await sendCommand(type, payload, options);
+    const response = await sendCommand(type, payload, { ...options, ...(type === 'playlist.import' ? { attempts: 1 } : {}) });
     live.markOwn();
     if (!response.ok && (response.error.code === 'UNAUTHENTICATED' || response.error.code === 'FORBIDDEN')) {
       live.recheck();

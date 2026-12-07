@@ -247,7 +247,7 @@ export class PlayerController {
         };
       }
       // Firefox may leave resume pending until a local gesture. Do not turn that
-      // permission wait into a media timeout/failure or consume a request allowance.
+      // permission wait into a media timeout/failure.
       void this.resumeContext().then(() => {
         if (this.disposed) return;
         this.update({ activated: this.context?.state === 'running', message: '' });

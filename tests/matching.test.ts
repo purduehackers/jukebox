@@ -100,7 +100,7 @@ test('non-catalog sources delegate untouched to inner source', async () => {
   assert.equal(fake.resolveCalls, 1);
 });
 
-test('service preview, submission, duplicate detection, errors, quota, and unconfigured catalog', async () => {
+test('service preview, submission, duplicate detection, errors, and unconfigured catalog', async () => {
   const clock = new FakeClock();
   const candidateUrl = 'https://youtu.be/GFOtrack001';
   const inner = new FakeSource().add(candidateUrl, { title: 'A New Kind Of Love Pt 1', artist: 'Ghost Funk Orchestra', durationSec: 212, recordingKey: 'same-recording' });
@@ -117,10 +117,10 @@ test('service preview, submission, duplicate detection, errors, quota, and uncon
     assert.ok(submitted.ok);
     const snapshot = svc.snapshot(alice);
     assert.equal(snapshot.requests[0]?.sourceUrl, canonicalizeUrl(MATCHING_FIXTURE_URLS.spotify).canonicalUrl);
-    assert.equal(snapshot.quota?.used, 1);
+    assert.equal(snapshot.requests.filter((r) => r.mine).length, 1);
     const duplicate = await run(svc, alice, 'request.submit', { url: candidateUrl });
     assert.equal(!duplicate.ok && duplicate.error.code, 'DUPLICATE_REQUEST');
-    assert.equal(svc.snapshot(alice).quota?.used, 1);
+    assert.equal(svc.snapshot(alice).requests.filter((r) => r.mine).length, 1);
 
     const errorService = new JukeboxService({ dbPath: ':memory:', clock, source: matching(inner), media });
     await run(errorService, admin, 'night.open', {});
@@ -128,7 +128,7 @@ test('service preview, submission, duplicate detection, errors, quota, and uncon
       const response = await run(errorService, alice, 'request.submit', { url });
       assert.equal(!response.ok && response.error.details?.kind, kind);
     }
-    assert.equal(errorService.snapshot(alice).quota?.used, 0);
+    assert.equal(errorService.snapshot(alice).requests.length, 0);
     errorService.close();
 
     const unconfigured = new JukeboxService({ dbPath: ':memory:', clock, source: new MatchingSource(inner, new UnconfiguredCatalog(), new FixtureCandidateSearch()), media });
@@ -186,7 +186,7 @@ test('admitted Spotify and Apple requests survive preparation (stored URLs are r
     assert.equal(entry.title, 'A New Kind Of Love (pt. 1)');
     const again = await run(svc, bob, 'request.submit', { url: MATCHING_FIXTURE_URLS.spotify });
     assert.equal(!again.ok && again.error.code, 'DUPLICATE_REQUEST', 'same recording via another service');
-    assert.equal(svc.snapshot(bob).quota?.used, 0);
+    assert.equal(svc.snapshot(bob).requests.filter((r) => r.mine).length, 0);
   } finally {
     svc.close();
   }

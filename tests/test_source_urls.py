@@ -3,7 +3,8 @@ from pathlib import Path
 import unittest
 import subprocess
 from unittest.mock import patch
-from jukebox.media import validate_source, duration_ok
+from jukebox.media import validate_source, validate_playlist_source, duration_ok
+from jukebox.playlist import playlist_items
 from jukebox.search import candidates
 from jukebox.server import search_candidates, resolve_source, ResolveUnavailable
 
@@ -109,3 +110,53 @@ class SourceURLParity(unittest.TestCase):
             with self.assertRaises(ValueError) as failure:
                 resolve_source('https://soundcloud.com/dj/preview-track', 'request')
             self.assertIn('preview', str(failure.exception))
+
+    def test_validate_playlist_source_and_playlist_items(self):
+        self.assertEqual(
+            validate_playlist_source('https://music.youtube.com/playlist?list=PLabc123_XYZ&si=foo'),
+            'https://www.youtube.com/playlist?list=PLabc123_XYZ',
+        )
+        self.assertEqual(
+            validate_playlist_source('https://m.soundcloud.com/Artist_Name/sets/My-Set/s-AbCdEf12/?utm_source=x'),
+            'https://soundcloud.com/artist_name/sets/my-set/s-AbCdEf12',
+        )
+        for bad in (
+            'https://www.youtube.com/watch?v=yL-4oSQwzJI&list=PLabc123',
+            'https://youtu.be/yL-4oSQwzJI',
+            'https://soundcloud.com/dj/track',
+            'http://www.youtube.com/playlist?list=PLabc123',
+            'https://open.spotify.com/playlist/1111111111111111111111',
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_playlist_source(bad)
+
+        parsed = playlist_items({
+            'title': '  Hack Night Mixtape  ',
+            'playlist_count': 6,
+            'entries': [
+                {'id': 'yL-4oSQwzJI', 'title': 'Valid Track', 'channel': 'Artist', 'duration': 180, 'thumbnail': 'https://img.example/1.jpg'},
+                {'id': 'bad', 'title': 'Bad ID', 'duration': 100},
+                {'id': 'abcdefghijk', 'title': '[Deleted video]', 'duration': 100},
+                {'id': 'lmnopqrstuv', 'title': 'Live', 'live_status': 'is_live', 'duration': 100},
+                {'id': 'wxyz0123456', 'title': 'Second Valid', 'uploader': 'Channel', 'duration': 200},
+                {'id': '00000000001', 'title': 'Truncated Third', 'channel': 'Ch', 'duration': 150},
+            ],
+        }, 'youtube', limit=2)
+        self.assertEqual(parsed['title'], 'Hack Night Mixtape')
+        self.assertEqual(parsed['totalCount'], 6)
+        self.assertEqual(parsed['truncated'], True)
+        self.assertEqual(parsed['skippedUnavailable'], 1)
+        self.assertEqual(len(parsed['items']), 1)
+        self.assertEqual(parsed['items'][0]['url'], 'https://www.youtube.com/watch?v=yL-4oSQwzJI')
+        self.assertEqual(parsed['items'][0]['recordingKey'], 'youtube:yL-4oSQwzJI')
+
+        sc_parsed = playlist_items({
+            'title': 'SC Set',
+            'entries': [
+                {'id': 998877, 'url': 'https://soundcloud.com/dj/track-one', 'title': 'Track One', 'uploader': 'DJ', 'duration': 195},
+                {'id': 112233, 'url': 'https://evil.example/track', 'title': 'Evil', 'duration': 100},
+            ],
+        }, 'soundcloud', limit=10)
+        self.assertEqual(len(sc_parsed['items']), 1)
+        self.assertEqual(sc_parsed['items'][0]['recordingKey'], 'soundcloud:998877')
+        self.assertEqual(sc_parsed['skippedUnavailable'], 1)

@@ -24,7 +24,7 @@ Reports save actual positions and acknowledge applied commands. Reloads resume n
 the durable checkpoint; explicit seeks take precedence over old reports. Media
 load/seek/play work is serialized, cancellable, and bounded. Superseded operations
 cannot start an old song or count as a technical failure. Real media errors retain
-bounded retries and quota refunds. The suspended master asset remains pinned.
+bounded retries. The suspended master asset remains pinned.
 
 A control-server outage does not stop buffered audio after an arbitrary timeout.
 On reconnection the display follows current server state and reports its actual

@@ -137,7 +137,7 @@ test('alerts band, request turn, queues, and unsupported-source guidance', async
     assert.match(addBar, /Queue/);
     assert.match(addBar, /Add to master/);
     assert.match(addBar, /Add to requests/);
-    assert.match(addBar, /YouTube, SoundCloud, Spotify, Apple Music, or Deezer track link/);
+    assert.match(addBar, /YouTube, SoundCloud, Spotify, Apple Music, or Deezer track or playlist link/);
     assert.doesNotMatch(addBar, /Master mixes welcome/);
     assert.match(text(master), /· mix/);
     assert.match(master, /Move up/);
@@ -243,4 +243,33 @@ test('queue panels render drag handles for sortable items, spacer for playing re
   } finally {
     await app.stop();
   }
+});
+
+test('AddBar renders importing spinner and playlist import summary', () => {
+  const pending = html(createElement(views.AddBar, {
+    actions,
+    lastAdd: { id: 'p1', label: 'Import', type: 'playlist.import', payload: { url: 'https://www.youtube.com/playlist?list=PL1', queue: 'request' }, status: 'pending', error: null, replayed: false, startedAt: 0, finishedAt: null, attempts: 1 },
+    nightOpen: true,
+  }));
+  assert.match(pending, /Importing playlist to requests…/);
+
+  const done = html(createElement(views.AddBar, {
+    actions,
+    lastAdd: {
+      id: 'p2',
+      label: 'Import',
+      type: 'playlist.import',
+      payload: { url: 'https://www.youtube.com/playlist?list=PL1', queue: 'master' },
+      status: 'ok',
+      error: null,
+      replayed: false,
+      startedAt: 0,
+      finishedAt: 1,
+      attempts: 1,
+      result: { queue: 'master', playlistTitle: 'Hack Night', entryIds: ['a', 'b'], added: 2, skipped: 1, failed: 1, totalCount: 10, truncated: true, errors: [] },
+    },
+    nightOpen: true,
+  }));
+  assert.match(done, /data-testid="playlist-summary"/);
+  assert.match(text(done), /Added 2 songs from “Hack Night” to master \(first 4 of 10\); 1 already queued; 1 unavailable\./);
 });

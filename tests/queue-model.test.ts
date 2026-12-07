@@ -10,7 +10,7 @@ import { checkReachable } from '../scripts/queue-qr.ts';
 
 const ALL_CODES: ErrorCode[] = [
   'BAD_REQUEST', 'UNAUTHENTICATED', 'FORBIDDEN', 'NOT_FOUND', 'REVISION_CONFLICT', 'IDEMPOTENCY_MISMATCH', 'GUARD_MISMATCH', 'NIGHT_CLOSED',
-  'NIGHT_ALREADY_OPEN', 'QUOTA_EXCEEDED', 'USERNAME_BANNED', 'USERNAME_REQUIRED', 'DUPLICATE_REQUEST', 'INVALID_SOURCE', 'SOURCE_UNSUPPORTED', 'SOURCE_UNAVAILABLE', 'DURATION_REJECTED',
+  'NIGHT_ALREADY_OPEN', 'USERNAME_BANNED', 'USERNAME_REQUIRED', 'DUPLICATE_REQUEST', 'INVALID_SOURCE', 'SOURCE_UNSUPPORTED', 'SOURCE_UNAVAILABLE', 'DURATION_REJECTED',
   'RATE_LIMITED', 'LEASE_HELD', 'STALE_LEASE', 'DEVICE_REVOKED', 'PAIRING_INVALID', 'NOTHING_PLAYABLE', 'INTERNAL',
 ];
 
@@ -25,7 +25,6 @@ test('every contract error code has attendee wording, and the user-facing ones s
     ['SOURCE_UNAVAILABLE', /private|removed|region/i],
     ['DURATION_REJECTED', /6 minutes/],
     ['DUPLICATE_REQUEST', /already/i],
-    ['QUOTA_EXCEEDED', /used all|fresh allowance/i],
     ['NIGHT_CLOSED', /no open night/i],
     ['UNAUTHENTICATED', /purdue hackers id/i],
     ['GUARD_MISMATCH', /different recording/i],
@@ -54,11 +53,12 @@ test('matching failures surface candidates; malformed or non-YouTube candidates 
   assert.equal(copy.body, 'Paste the YouTube link of the version you want.');
 });
 
-test('every request state explains itself and its allowance effect', () => {
+test('every request state explains itself without allowance copy', () => {
   const states: RequestStatus[] = ['preparing', 'ready', 'playing', 'played', 'failed', 'removed', 'skipped', 'archived'];
-  for (const status of states) assert.ok(STATUS_COPY[status].label && STATUS_COPY[status].detail, status);
-  assert.equal(STATUS_COPY.failed.allowance, 'refunded');
-  for (const s of ['removed', 'skipped'] as const) assert.match(STATUS_COPY[s].detail, /still counts/i);
+  for (const status of states) {
+    assert.ok(STATUS_COPY[status].label && STATUS_COPY[status].detail, status);
+    assert.doesNotMatch(STATUS_COPY[status].detail, /allowance|three/i, status);
+  }
 });
 
 const entry = (id: string, status: RequestStatus, durationSec = 180): RequestEntryView => ({ id, title: id, artist: null, durationSec, status });

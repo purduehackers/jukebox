@@ -1,9 +1,9 @@
 // Deterministic local adapters for development and tests. No network or credentials.
 import { randomUUID } from 'node:crypto';
-import type { AssetDescriptor, Identity, MediaPurpose, ResolvedSource, SourceRef } from '../contract/types.ts';
-import type { Clock, IdentityPort, JobState, LoginStart, MediaPort, SourcePort } from '../core/ports.ts';
+import type { AssetDescriptor, Identity, MediaPurpose, PlaylistRef, ResolvedSource, SourceRef } from '../contract/types.ts';
+import type { Clock, IdentityPort, JobState, LoginStart, MediaPort, PlaylistResolution, SourcePort } from '../core/ports.ts';
 import { PortError } from '../core/ports.ts';
-import { canonicalizeUrl } from '../core/sources.ts';
+import { canonicalizePlaylistUrl, canonicalizeUrl } from '../core/sources.ts';
 
 export class FakeClock implements Clock {
   t: number;
@@ -32,6 +32,7 @@ export interface FakeTrack {
 /** Catalog keyed by canonical URL. Unknown items are unavailable, never invented. */
 export class FakeSource implements SourcePort {
   catalog = new Map<string, FakeTrack>();
+  playlists = new Map<string, { title: string | null; urls: string[] }>();
   failNext: PortError | null = null;
   resolveCalls = 0;
   canonicalize(url: string): SourceRef {
@@ -39,6 +40,10 @@ export class FakeSource implements SourcePort {
   }
   add(url: string, track: FakeTrack) {
     this.catalog.set(canonicalizeUrl(url).canonicalUrl, track);
+    return this;
+  }
+  addPlaylist(url: string, urls: string[], title: string | null = null) {
+    this.playlists.set(canonicalizePlaylistUrl(url).canonicalUrl, { title, urls: [...urls] });
     return this;
   }
   async resolve(ref: SourceRef, _purpose: MediaPurpose): Promise<ResolvedSource> {
@@ -62,6 +67,34 @@ export class FakeSource implements SourcePort {
       ...(track.artworkUrl ? { artworkUrl: track.artworkUrl } : {}),
       selection: { fake: ref.canonicalUrl },
     };
+  }
+  async resolvePlaylist(ref: PlaylistRef, purpose: MediaPurpose, limit: number): Promise<PlaylistResolution> {
+    if (this.failNext) {
+      const failure = this.failNext;
+      this.failNext = null;
+      throw failure;
+    }
+    const entry = this.playlists.get(ref.canonicalUrl);
+    if (!entry) throw new PortError('SOURCE_UNAVAILABLE', 'That playlist is unavailable');
+    const items: ResolvedSource[] = [];
+    const errors: string[] = [];
+    let failed = 0;
+    const totalCount = entry.urls.length;
+    const truncated = totalCount > limit;
+    for (const rawUrl of entry.urls.slice(0, limit)) {
+      try {
+        const itemRef = this.canonicalize(rawUrl);
+        const resolved = await this.resolve(itemRef, purpose);
+        if ((purpose === 'request' && resolved.durationSec >= 360) || (purpose === 'master' && resolved.durationSec > 4 * 3600)) {
+          throw new PortError('DURATION_REJECTED', `${resolved.title} exceeds duration limit`);
+        }
+        items.push(resolved);
+      } catch (error) {
+        failed++;
+        if (errors.length < 5) errors.push(error instanceof Error ? error.message : 'Track unavailable');
+      }
+    }
+    return { title: entry.title, totalCount, truncated, items, failed, errors };
   }
 }
 

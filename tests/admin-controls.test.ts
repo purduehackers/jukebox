@@ -253,7 +253,7 @@ test('seek, replay, and volume: guards, same-intent retries, and bounded slider 
   }
 });
 
-test('reorder and remove both queues; removing the playing request ends its turn without refund', async () => {
+test('reorder and remove both queues; removing the playing request ends its turn', async () => {
   const app = await startApp({ periodMs: 60_000 });
   try {
     const a = await organizer(app, 'organizer1');
@@ -304,14 +304,14 @@ test('reorder and remove both queues; removing the playing request ends its turn
     const mixAtInterrupt = snap.suspendedMaster!.entryId;
     assert.equal(describeTurn(snap, snap.serverTime).kind, 'in_request');
 
-    // Remove the playing request: queue-and-playback action. Turn ends, master resumes, allowance stays spent.
-    assert.equal((await alice.snapshot()).quota!.used, 2);
+    // Remove the playing request: queue-and-playback action. Turn ends, master resumes.
+    assert.equal((await alice.snapshot()).requests.filter((r) => r.mine).length, 2);
     assert.ok((await a.raw('request.remove', { entryId: r1 })).body.ok);
     snap = await a.snapshot();
     assert.equal(snap.schedule.phase, 'master');
     assert.equal(snap.nowPlaying!.entryId, mixAtInterrupt, 'the suspended mix resumes');
     assert.equal(snap.suspendedMaster, null);
-    assert.equal((await alice.snapshot()).quota!.used, 2, 'removal does not refund');
+    assert.equal((await alice.snapshot()).requests.find((r) => r.id === r1)?.status, 'removed');
     assert.deepEqual(waitingRequests(snap).map((r) => r.id), [r3], 'only one request per turn: the next waits a full period');
     assert.equal(snap.schedule.turnDue, false);
 
@@ -473,8 +473,8 @@ test('unsupported sources get specific explanations and nothing is added', async
     const runner = new CommandRunner(admin.send);
     const attempts = [
       ['https://open.spotify.com/track/1OAFmguvHB2OI2AMYXpmyG', /Try the exact YouTube recording/],
-      ['https://www.youtube.com/playlist?list=PLabc', /Playlists and albums cannot be imported yet/],
-      ['https://music.apple.com/us/album/x/123456', /Playlists and albums cannot be imported yet/],
+      ['https://www.youtube.com/playlist?list=PLabc', /Playlists and albums cannot be requested/],
+      ['https://music.apple.com/us/album/x/123456', /Playlists and albums cannot be requested/],
       ['https://example.com/track.mp3', /not a supported source/],
     ] as const;
     for (const [url, expected] of attempts) {
@@ -677,16 +677,16 @@ test('drag-and-drop anchors reorder master and waiting requests over multiple po
     const r3 = await submit(app, bob, URLS.r3);
     const r4 = await submit(app, bob, URLS.song);
 
-    // Start playing r1 so only [r2, r3, r4] are sortable waiting requests.
+    // Round-robin puts waiting requests in [r1, r3, r2, r4]; start playing r1 so [r3, r2, r4] wait.
     assert.ok((await admin.raw('request.playNow', { entryId: r1 })).body.ok);
     const waitingBefore = waitingRequests(await admin.snapshot()).map((r) => r.id);
-    assert.deepEqual(waitingBefore, [r2, r3, r4]);
+    assert.deepEqual(waitingBefore, [r3, r2, r4]);
 
-    const reqMove = dropAnchor(waitingBefore, r4, r2)!;
+    const reqMove = dropAnchor(waitingBefore, r4, r3)!;
     assert.ok((await admin.raw('request.move', { entryId: r4, ...reqMove })).body.ok);
     const snap = await admin.snapshot();
     assert.equal(snap.nowPlaying!.entryId, r1, 'playing request stays untouched');
-    assert.deepEqual(waitingRequests(snap).map((r) => r.id), [r4, r2, r3]);
+    assert.deepEqual(waitingRequests(snap).map((r) => r.id), [r4, r3, r2]);
   } finally {
     await app.stop();
   }

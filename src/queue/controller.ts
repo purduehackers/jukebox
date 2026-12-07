@@ -88,7 +88,7 @@ export class RequestFlow {
     for (const listener of this.listeners) listener();
   }
 
-  /** Check what the link means without spending allowance. */
+  /** Check what the link means without touching the queue. */
   check(): Promise<void> {
     if (this.inflight) return this.inflight;
     const url = this.state.url.trim();
@@ -111,7 +111,7 @@ export class RequestFlow {
   /**
    * Submit exactly what was previewed. The commandId is bound to (link, recording) and kept
    * until the server gives a final answer, so a double tap, a lost response, or a page reload
-   * replays one command instead of spending allowance twice.
+   * replays one command instead of submitting twice.
    */
   submit(): Promise<void> {
     if (this.inflight) return this.inflight;

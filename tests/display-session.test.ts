@@ -155,7 +155,7 @@ test('request reload restores its own checkpoint and duplicate display ends adva
   assert.equal(resumed.kind, 'master');
   await h.ok(other, 'player.report', { ...report, generation: reload.generation, epoch: current.epoch, status: 'ended', positionSec: 180 });
   assert.equal(h.snap(other).desired!.loadId, resumed.loadId);
-  assert.equal(h.snap(h.alice).quota!.used, 1);
+  assert.equal(h.snap(h.alice).requests.find((r) => r.id === request.entryId)?.status, 'played');
 });
 
 test('closed nights never wait for playback acknowledgement or show stale player alerts', async (t) => {

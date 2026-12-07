@@ -29,7 +29,7 @@ export interface Intent {
 }
 
 const HISTORY = 12;
-const isAdd = (type: CommandType) => type === 'master.add' || type === 'request.submit';
+const isAdd = (type: CommandType) => type === 'master.add' || type === 'request.submit' || type === 'playlist.import';
 
 export class CommandRunner {
   private intents: Intent[] = [];

@@ -46,7 +46,7 @@ test('Deezer track links drop locale and tracking params and reparse idempotentl
     assert.throws(() => canonicalizeUrl(url), { name: 'Error' }, url);
   }
 });
-test('navigation variants share duplicate identity; time does not shorten admission duration or spend quota', async () => {
+test('navigation variants share duplicate identity; time does not shorten admission duration or enqueue rejected links', async () => {
   const h = harness();
   try {
     await h.startNight();
@@ -54,15 +54,15 @@ test('navigation variants share duplicate identity; time does not shorten admiss
     // API URL bound moves to 2048 in the shared owner branch; exercise the
     // long URL directly above and use current <=300 API inputs here.
     for (const url of cases.accepted.filter((value: string) => value.length <= 300)) await h.fails('DURATION_REJECTED', h.alice, 'request.submit', { url });
-    assert.equal(h.snap(h.alice).quota?.used, 0);
+    assert.equal(h.snap(h.alice).requests.length, 0);
     h.source.add(canonical, { title: 'Short recording fixture', durationSec: 100 });
     const command = { commandId: crypto.randomUUID(), type: 'request.submit' as const, payload: { url: cases.accepted[0] } };
     assert.equal((await h.svc.execute(h.alice, command)).ok, true);
     const replay = await h.svc.execute(h.alice, command);
     assert.equal(replay.ok && replay.replayed, true);
     await h.fails('DUPLICATE_REQUEST', h.bob, 'request.submit', { url: cases.accepted[1] });
-    assert.equal(h.snap(h.alice).quota?.used, 1);
-    assert.equal(h.snap(h.bob).quota?.used, 0);
+    assert.equal(h.snap(h.alice).requests.filter((r) => r.mine).length, 1);
+    assert.equal(h.snap(h.bob).requests.filter((r) => r.mine).length, 0);
   } finally { h.svc.close(); }
 });
 
@@ -105,7 +105,7 @@ test('SoundCloud tracks work for master mixes and attendee requests with duplica
     await h.fails('DURATION_REJECTED', h.alice, 'request.submit', { url: scMix });
     await h.ok(h.alice, 'request.submit', { url: 'https://www.soundcloud.com/Indie-Artist/Cool-Song/?in=indie-artist/sets/ep&si=abc' });
     await h.fails('DUPLICATE_REQUEST', h.bob, 'request.submit', { url: 'https://m.soundcloud.com/indie-artist/cool-song' });
-    assert.equal(h.snap(h.alice).quota?.used, 1);
-    assert.equal(h.snap(h.bob).quota?.used, 0);
+    assert.equal(h.snap(h.alice).requests.filter((r) => r.mine).length, 1);
+    assert.equal(h.snap(h.bob).requests.filter((r) => r.mine).length, 0);
   } finally { h.svc.close(); }
 });

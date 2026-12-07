@@ -1,4 +1,4 @@
-// Authoritative queue, scheduler, quota, and device-authority service.
+// Authoritative queue, scheduler, and device-authority service.
 // All state changes run in one SQLite `begin immediate` transaction; async work
 // (source resolution, preparation, cache retention) happens outside transactions
 // and is re-validated when its result is applied.
@@ -11,9 +11,10 @@ import type {
 } from '../contract/types.ts';
 import { CONTRACT_VERSION, POLICY } from '../contract/types.ts';
 import { COMMAND_ROLES, ValidationError, parseEnvelope } from '../contract/validate.ts';
-import type { Clock, JobState, MediaPort, SourcePort } from '../core/ports.ts';
+import type { Clock, JobState, MediaPort, PlaylistResolution, SourcePort } from '../core/ports.ts';
 import { PortError } from '../core/ports.ts';
-import { canonicalizeUrl } from '../core/sources.ts';
+import { orderRequestsRoundRobin } from '../core/round-robin.ts';
+import { canonicalizePlaylistUrl, canonicalizeUrl } from '../core/sources.ts';
 import { openDatabase } from './db.ts';
 
 function isHttpArtworkUrl(value: string): boolean {
@@ -63,6 +64,7 @@ interface RequestRow {
   artwork_url: string | null;
   status: string; job_id: string | null; asset: string | null; prep_attempts: number; play_attempts: number;
   charged: number; refunded: number; error: string | null; created_at: number; finished_at: number | null;
+  turn_seq: number | null; manual_order: number;
 }
 interface PlaybackRow {
   phase: Phase; intent: 'playing' | 'paused'; period_started_at: number | null; current_id: string | null;
@@ -71,6 +73,7 @@ interface PlaybackRow {
   lease_device: string | null; lease_expires: number; observed: string | null; acked_epoch: number | null;
   unconfirmed_noted: number; no_master: number; autostart: number; mode: QueueMode; period_ms: number | null; period_paused_at: number | null;
   quota_enabled: number; visualizer_mode: VisualizerMode; visualizer_preset: string | null; visualizer_preset_nonce: number;
+  request_turn_seq: number;
 }
 interface Suspended { itemId: string; positionSec: number; loadId: number }
 interface NightRow { id: string; status: 'open' | 'closed'; opened_at: number; closed_at: number | null }
@@ -86,6 +89,7 @@ interface Tx {
 
 const UNSTORED: CommandType[] = ['player.report', 'device.pair', 'display.connect', 'request.preview'];
 const NOT_REPLAYED: ErrorCode[] = ['REVISION_CONFLICT', 'UNAUTHENTICATED', 'FORBIDDEN', 'INTERNAL', 'IDEMPOTENCY_MISMATCH'];
+const MAX_ADMITTED_JOBS = 4;
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const PAIR_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 
@@ -102,6 +106,7 @@ export class JukeboxService {
   private listeners = new Set<(revision: number) => void>();
   private retained: string | null = null;
   private reconciling: Promise<void> | null = null;
+  private closed = false;
   private previewLimit: { max: number; windowMs: number };
   private previewTimes = new Map<string, number[]>();
   private openDisplayStreams = new Map<string, number>();
@@ -131,6 +136,7 @@ export class JukeboxService {
   }
 
   close() {
+    this.closed = true;
     this.db.close();
     this.writerLock?.close();
     this.writerLock = null;
@@ -276,7 +282,45 @@ export class JukeboxService {
   }
 
   /** Async validation that must not run inside a transaction. */
-  private async precheck(actor: Actor, envelope: CommandEnvelope): Promise<ResolvedSource | null> {
+  private async precheck(actor: Actor, envelope: CommandEnvelope): Promise<ResolvedSource | { playlist: PlaylistResolution } | null> {
+    if (envelope.type === 'playlist.import') {
+      const { url, queue } = envelope.payload as { url: string; queue: 'master' | 'request' };
+      const ref = canonicalizePlaylistUrl(url);
+      if (queue === 'request' && !this.openNight()) {
+        throw new CommandError('NIGHT_CLOSED', 'Requests are closed until an organizer opens tonight’s session');
+      }
+      if (!this.source.resolvePlaylist) {
+        throw new PortError('SOURCE_UNSUPPORTED', 'Playlist import is not supported by this source');
+      }
+      const raw = await this.source.resolvePlaylist(ref, queue, this.policy.playlistMaxItems);
+      const validItems: ResolvedSource[] = [];
+      let failed = raw.failed;
+      const errors = [...raw.errors];
+      for (const item of raw.items) {
+        if (item.artworkUrl !== undefined && !isHttpArtworkUrl(item.artworkUrl)) {
+          failed++;
+          if (errors.length < 5) errors.push(`${item.title}: invalid artwork URL`);
+          continue;
+        }
+        if (!(item.durationSec > 0)) {
+          failed++;
+          if (errors.length < 5) errors.push(`${item.title}: recording has no known duration`);
+          continue;
+        }
+        if (queue === 'request' && item.durationSec >= this.policy.requestMaxSec) {
+          failed++;
+          if (errors.length < 5) errors.push(`${item.title}: exceeds 6 minute request limit`);
+          continue;
+        }
+        if (queue === 'master' && item.durationSec > this.policy.masterMaxSec) {
+          failed++;
+          if (errors.length < 5) errors.push(`${item.title}: exceeds 4 hour master limit`);
+          continue;
+        }
+        validItems.push(item);
+      }
+      return { playlist: { ...raw, items: validItems, failed, errors } };
+    }
     if (envelope.type !== 'request.submit' && envelope.type !== 'master.add') return null;
     const { url } = envelope.payload as { url: string };
     const ref = this.source.canonicalize(url);
@@ -285,9 +329,6 @@ export class JukeboxService {
       if (!night) throw new CommandError('NIGHT_CLOSED', 'Requests are closed until an organizer opens tonight’s session');
       const identity = (actor as { identity: Identity }).identity;
       this.assertUsernameCanRequest(identity);
-      if (this.quotaEnabledNow() && this.quotaUsed(night.id, identity.key) >= this.policy.quotaPerNight) {
-        throw new CommandError('QUOTA_EXCEEDED', `You have used all ${this.policy.quotaPerNight} requests for tonight`);
-      }
     }
     const purpose: MediaPurpose = envelope.type === 'request.submit' ? 'request' : 'master';
     const resolved = await this.source.resolve(ref, purpose);
@@ -327,9 +368,6 @@ export class JukeboxService {
       const ref = this.source.canonicalize((envelope.payload as { url: string }).url);
       const night = this.openNight();
       if (!night) throw new CommandError('NIGHT_CLOSED', 'Requests are closed until an organizer opens tonight’s session');
-      const used = this.quotaUsed(night.id, identity.key);
-      const limit = this.policy.quotaPerNight;
-      if (this.quotaEnabledNow() && used >= limit) throw new CommandError('QUOTA_EXCEEDED', `You have used all ${limit} requests for tonight`);
       const resolved = await this.source.resolve(ref, 'request');
       this.assertUsernameCanRequest(identity);
       if (!(resolved.durationSec > 0)) throw new PortError('SOURCE_UNAVAILABLE', 'Recording has no known duration');
@@ -345,7 +383,6 @@ export class JukeboxService {
           durationSec: resolved.durationSec, recordingKey: resolved.recordingKey },
         match: resolved.match ?? null,
         verdict,
-        quota: { used, limit, remaining: limit - used },
       };
       return { ok: true, commandId: envelope.commandId, revision: this.revision(), result: result as never, replayed: false };
     } catch (error) {
@@ -353,15 +390,17 @@ export class JukeboxService {
     }
   }
 
-  private apply(tx: Tx, actor: Actor, envelope: CommandEnvelope, resolved: ResolvedSource | null): unknown {
+  private apply(tx: Tx, actor: Actor, envelope: CommandEnvelope, prepared: ResolvedSource | { playlist: PlaylistResolution } | null): unknown {
     const p = envelope.payload as Record<string, unknown>;
     const type = envelope.type;
+    const resolved = prepared && !('playlist' in prepared) ? prepared : null;
     switch (type) {
       case 'night.open': return this.nightOpen(tx);
       case 'night.close': return this.nightClose(tx);
       case 'master.add': return this.masterAdd(tx, resolved!, (actor as { identity: Identity }).identity, envelope.commandId);
       case 'master.remove': return this.masterRemove(tx, p.entryId as string);
       case 'master.move': return this.move(tx, 'master_items', p.entryId as string, p.afterEntryId as string | null);
+      case 'playlist.import': return this.playlistImport(tx, (actor as { identity: Identity }).identity, p.queue as 'master' | 'request', (prepared as { playlist: PlaylistResolution }).playlist, envelope.commandId);
       case 'request.remove': return this.requestRemove(tx, p.entryId as string);
       case 'request.move': return this.move(tx, 'requests', p.entryId as string, p.afterEntryId as string | null);
       case 'request.preview': throw new Error('request.preview is handled before the transaction');
@@ -373,7 +412,6 @@ export class JukeboxService {
       case 'queue.mode': return this.setMode(tx, p.mode as QueueMode);
       case 'queue.timer': return this.setTimerPaused(tx, p.paused as boolean);
       case 'queue.interval': return this.setInterval(tx, p.periodMs as number | null);
-      case 'quota.set': return this.setQuota(tx, p.enabled as boolean);
       case 'visualizer.mode': return this.setVisualizerMode(tx, p.mode as VisualizerMode);
       case 'visualizer.preset': return this.setVisualizerPreset(tx, p.preset as string | null, p.next === true);
       case 'request.playNow': return this.playNow(tx, p.entryId as string);
@@ -440,9 +478,32 @@ export class JukeboxService {
     return this.db.prepare("select * from nights where status = 'open'").get() as unknown as NightRow | undefined;
   }
 
-  private quotaUsed(nightId: string, requesterKey: string): number {
-    return (this.db.prepare('select count(*) as n from requests where night_id = ? and requester_key = ? and charged = 1 and refunded = 0')
-      .get(nightId, requesterKey) as { n: number }).n;
+  private rebalanceRequestQueue(nightId: string) {
+    const rows = this.db.prepare(
+      "select rowid, id, requester_key, created_at, order_key, manual_order from requests where night_id = ? and status in ('preparing', 'ready') order by order_key asc, rowid asc",
+    ).all(nightId) as { rowid: number; id: string; requester_key: string; created_at: number; order_key: number; manual_order: number }[];
+    if (rows.length <= 1) return;
+    const turns = this.db.prepare(
+      "select requester_key, max(turn_seq) as last_turn from requests where night_id = ? and turn_seq is not null and status in ('playing', 'played', 'skipped', 'removed') group by requester_key",
+    ).all(nightId) as { requester_key: string; last_turn: number }[];
+    const lastTurnByRequester = new Map(turns.map((t) => [t.requester_key, t.last_turn]));
+    const orderedIds = orderRequestsRoundRobin(
+      rows.map((r) => ({
+        id: r.id,
+        requesterKey: r.requester_key,
+        createdAt: r.created_at,
+        arrivalSeq: r.rowid,
+        manualOrder: !!r.manual_order,
+      })),
+      lastTurnByRequester,
+    );
+    const currentOrder = new Map(rows.map((r) => [r.id, r.order_key]));
+    const update = this.db.prepare('update requests set order_key = ? where id = ?');
+    for (let i = 0; i < orderedIds.length; i++) {
+      const id = orderedIds[i]!;
+      const nextKey = i + 1;
+      if (currentOrder.get(id) !== nextKey) update.run(nextKey, id);
+    }
   }
 
   private master(id: string | null): MasterRow | undefined {
@@ -519,7 +580,10 @@ export class JukeboxService {
     tx.pb.phase = 'request';
     tx.pb.current_id = request.id;
     tx.pb.suspended = suspend ? JSON.stringify(suspend) : null;
-    this.db.prepare("update requests set status = 'playing', play_attempts = play_attempts + 1 where id = ?").run(request.id);
+    tx.pb.request_turn_seq++;
+    this.db.prepare("update requests set status = 'playing', play_attempts = play_attempts + 1, turn_seq = ? where id = ?")
+      .run(tx.pb.request_turn_seq, request.id);
+    this.rebalanceRequestQueue(request.night_id);
     this.newLoad(tx, 0);
     this.emit(tx, 'request.started', { entryId: request.id, suspendedMaster: suspend });
   }
@@ -639,10 +703,11 @@ export class JukeboxService {
   private onRequestEnded(tx: Tx, status: 'played' | 'skipped' | 'removed' | 'failed' | 'archived', error: string | null = null) {
     const id = tx.pb.current_id;
     if (id) {
-      const refund = status === 'failed' ? 1 : 0;
-      this.db.prepare('update requests set status = ?, refunded = max(refunded, ?), error = ?, finished_at = ? where id = ?')
-        .run(status, refund, error, tx.now, id);
-      this.emit(tx, `request.${status}`, { entryId: id, refunded: refund === 1 });
+      const row = this.request(id);
+      this.db.prepare('update requests set status = ?, error = ?, finished_at = ? where id = ?')
+        .run(status, error, tx.now, id);
+      if (status === 'failed' && row) this.rebalanceRequestQueue(row.night_id);
+      this.emit(tx, `request.${status}`, { entryId: id });
     }
     this.finishTurn(tx, status !== 'archived');
   }
@@ -703,6 +768,100 @@ export class JukeboxService {
     return { entryId: id };
   }
 
+  private playlistImport(
+    tx: Tx,
+    identity: Identity,
+    queue: 'master' | 'request',
+    resolution: PlaylistResolution,
+    commandId: string,
+  ) {
+    let night: NightRow | undefined;
+    if (queue === 'request') {
+      night = this.openNight();
+      if (!night) throw new CommandError('NIGHT_CLOSED', 'Requests are closed until an organizer opens tonight’s session');
+    }
+    const seen = new Set<string>();
+    if (queue === 'request') {
+      const existing = this.db.prepare("select recording_key from requests where night_id = ? and status in ('preparing','ready')")
+        .all(night!.id) as { recording_key: string }[];
+      for (const row of existing) seen.add(row.recording_key);
+    } else {
+      const existing = this.db.prepare('select recording_key from master_items where removed = 0')
+        .all() as { recording_key: string }[];
+      for (const row of existing) seen.add(row.recording_key);
+    }
+
+    let nextKey = queue === 'request'
+      ? ((this.db.prepare('select max(order_key) as k from requests where night_id = ?').get(night!.id) as { k: number | null }).k ?? 0)
+      : ((this.db.prepare('select max(order_key) as k from master_items').get() as { k: number | null }).k ?? 0);
+
+    const entryIds: string[] = [];
+    let skipped = 0;
+    const insertMaster = this.db.prepare(`insert into master_items(id, order_key, source_url, provider, title, artist, artwork_url, duration_sec, recording_key,
+      selection, status, created_at) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?)`);
+    const insertRequest = this.db.prepare(`insert into requests(id, night_id, requester_key, requester_name, order_key, source_url, provider, title, artist, artwork_url,
+      duration_sec, recording_key, selection, status, created_at) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?)`);
+    const requesterName = identity.username ?? identity.displayName;
+
+    for (const item of resolution.items) {
+      if (seen.has(item.recordingKey)) {
+        skipped++;
+        continue;
+      }
+      seen.add(item.recordingKey);
+      const id = randomUUID();
+      nextKey++;
+      if (queue === 'master') {
+        insertMaster.run(
+          id, nextKey, item.ref.canonicalUrl, item.ref.provider, item.title, item.artist,
+          item.artworkUrl ?? null, item.durationSec, item.recordingKey, JSON.stringify(item.selection ?? null), tx.now,
+        );
+      } else {
+        insertRequest.run(
+          id, night!.id, identity.key, requesterName, nextKey, item.ref.canonicalUrl, item.ref.provider, item.title, item.artist,
+          item.artworkUrl ?? null, item.durationSec, item.recordingKey, JSON.stringify(item.selection ?? null), tx.now,
+        );
+      }
+      entryIds.push(id);
+    }
+
+    if (entryIds.length === 0) {
+      if (skipped > 0 && resolution.failed === 0) {
+        throw new CommandError(
+          'DUPLICATE_REQUEST',
+          queue === 'request'
+            ? 'All tracks from that playlist are already waiting in the queue'
+            : 'All tracks from that playlist are already in the master list',
+        );
+      }
+      throw new CommandError('SOURCE_UNAVAILABLE', resolution.errors[0] ?? 'No playable audio tracks could be imported from that playlist');
+    }
+
+    if (queue === 'request') this.rebalanceRequestQueue(night!.id);
+    const countLabel = `${entryIds.length} song${entryIds.length === 1 ? '' : 's'}`;
+    const summaryTitle = resolution.title ? `${resolution.title} (${countLabel})` : `Playlist (${countLabel})`;
+    this.emit(tx, 'playlist.imported', {
+      commandId,
+      queue,
+      username: requesterName,
+      title: summaryTitle,
+      added: entryIds.length,
+      skipped,
+      failed: resolution.failed,
+    });
+    return {
+      queue,
+      playlistTitle: resolution.title,
+      entryIds,
+      added: entryIds.length,
+      skipped,
+      failed: resolution.failed,
+      totalCount: resolution.totalCount,
+      truncated: resolution.truncated,
+      errors: resolution.errors,
+    };
+  }
+
   private masterRemove(tx: Tx, id: string) {
     const row = this.master(id);
     if (!row || row.removed) throw new CommandError('NOT_FOUND', 'Master item not found');
@@ -726,7 +885,11 @@ export class JukeboxService {
     if (after !== null && index < 0) throw new CommandError('NOT_FOUND', 'Target entry is not in this queue');
     const before = index >= 0 ? others[index]!.order_key : (others[0]?.order_key ?? 1) - 1;
     const next = others[index + 1]?.order_key ?? before + 2;
-    this.db.prepare(`update ${table} set order_key = ? where id = ?`).run((before + next) / 2, id);
+    if (table === 'requests') {
+      this.db.prepare('update requests set order_key = ?, manual_order = 1 where id = ?').run((before + next) / 2, id);
+    } else {
+      this.db.prepare('update master_items set order_key = ? where id = ?').run((before + next) / 2, id);
+    }
     this.emit(tx, `${table === 'requests' ? 'request' : 'master'}.moved`, { entryId: id, afterEntryId: after });
     return {};
   }
@@ -738,7 +901,8 @@ export class JukeboxService {
       this.onRequestEnded(tx, 'removed');
     } else {
       this.db.prepare("update requests set status = 'removed', finished_at = ? where id = ?").run(tx.now, id);
-      this.emit(tx, 'request.removed', { entryId: id, refunded: false });
+      this.rebalanceRequestQueue(row.night_id);
+      this.emit(tx, 'request.removed', { entryId: id });
     }
     return {};
   }
@@ -871,21 +1035,6 @@ export class JukeboxService {
       tx.pb.period_ms = periodMs;
     }
     return {};
-  }
-
-  /** Absolute, idempotent quota toggle; persists in the playback singleton across restarts and nights. */
-  private setQuota(tx: Tx, enabled: boolean) {
-    const previous = !!tx.pb.quota_enabled;
-    if (previous === enabled) return {};
-    tx.pb.quota_enabled = enabled ? 1 : 0;
-    this.emit(tx, 'quota.set', { enabled, previous });
-    return {};
-  }
-
-  /** Outside a transaction (async precheck/preview), read the durable flag straight from the singleton. */
-  private quotaEnabledNow(): boolean {
-    const row = this.db.prepare('select quota_enabled from playback where id = 1').get() as { quota_enabled: number };
-    return !!row.quota_enabled;
   }
 
   /** Absolute, idempotent visualizer mode toggle; never touches audio playback epoch. */
@@ -1112,8 +1261,6 @@ export class JukeboxService {
     this.assertUsernameCanRequest(identity);
     const night = this.openNight();
     if (!night) throw new CommandError('NIGHT_CLOSED', 'Requests are closed until an organizer opens tonight’s session');
-    const used = this.quotaUsed(night.id, identity.key);
-    if (!!tx.pb.quota_enabled && used >= this.policy.quotaPerNight) throw new CommandError('QUOTA_EXCEEDED', `You have used all ${this.policy.quotaPerNight} requests for tonight`);
     const duplicate = this.db.prepare("select id from requests where night_id = ? and recording_key = ? and status in ('preparing','ready')")
       .get(night.id, resolved.recordingKey);
     if (duplicate) throw new CommandError('DUPLICATE_REQUEST', 'That recording is already waiting in the queue');
@@ -1123,9 +1270,9 @@ export class JukeboxService {
       duration_sec, recording_key, selection, status, created_at) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?) `)
       .run(id, night.id, identity.key, identity.username ?? identity.displayName, max + 1, resolved.ref.canonicalUrl, resolved.ref.provider, resolved.title,
         resolved.artist, resolved.artworkUrl ?? null, resolved.durationSec, resolved.recordingKey, JSON.stringify(resolved.selection ?? null), tx.now);
+    this.rebalanceRequestQueue(night.id);
     this.emit(tx, 'request.submitted', { entryId: id, commandId, username: identity.username ?? identity.displayName, title: resolved.title });
-    const limit = this.policy.quotaPerNight;
-    return { entryId: id, quota: { used: used + 1, limit, remaining: limit - used - 1 } };
+    return { entryId: id };
   }
 
   private usernameBanError(identity: Identity): CommandError | null {
@@ -1173,9 +1320,13 @@ export class JukeboxService {
   }
 
   private async reconcileOnce() {
+    if (this.closed) return;
     this.tick();
+    if (this.closed) return;
     await this.pumpPreparation();
+    if (this.closed) return;
     this.tick();
+    if (this.closed) return;
     await this.syncRetention();
   }
 
@@ -1221,22 +1372,60 @@ export class JukeboxService {
   }
 
   private async pumpPreparation() {
-    const pending = [
-      ...(this.db.prepare("select * from master_items where status = 'preparing' and removed = 0").all() as unknown as MasterRow[])
-        .map((row) => ({ table: 'master_items' as const, row: row as MasterRow | RequestRow })),
-      ...(this.db.prepare("select * from requests where status = 'preparing'").all() as unknown as RequestRow[])
-        .map((row) => ({ table: 'requests' as const, row: row as MasterRow | RequestRow })),
-    ];
-    await Promise.all(pending.map(async ({ table, row }) => {
-      if (this.preparing.has(row.id)) return;
-      this.preparing.add(row.id);
-      try {
-        const jobId = row.job_id ?? await this.startJob(table, row);
-        if (jobId) await this.pollJob(table, { ...row, job_id: jobId });
-      } finally {
-        this.preparing.delete(row.id);
-      }
-    }));
+    for (let pass = 0; pass < 64; pass++) {
+      if (this.closed) return;
+      const pending = [
+        ...(this.db.prepare("select * from master_items where status = 'preparing' and removed = 0 order by order_key asc, rowid asc").all() as unknown as MasterRow[])
+          .map((row) => ({ table: 'master_items' as const, row: row as MasterRow | RequestRow })),
+        ...(this.db.prepare("select * from requests where status = 'preparing' order by order_key asc, rowid asc").all() as unknown as RequestRow[])
+          .map((row) => ({ table: 'requests' as const, row: row as MasterRow | RequestRow })),
+      ];
+      if (!pending.length) return;
+
+      const inFlight = pending.filter(({ row }) => row.job_id !== null);
+      await Promise.all(inFlight.map(async ({ table, row }) => {
+        if (this.preparing.has(row.id) || this.closed) return;
+        this.preparing.add(row.id);
+        try {
+          await this.pollJob(table, row);
+        } finally {
+          this.preparing.delete(row.id);
+        }
+      }));
+      if (this.closed) return;
+
+      const activeCount =
+        (this.db.prepare("select count(*) as n from master_items where status = 'preparing' and removed = 0 and job_id is not null").get() as { n: number }).n +
+        (this.db.prepare("select count(*) as n from requests where status = 'preparing' and job_id is not null").get() as { n: number }).n;
+      const slots = Math.max(0, MAX_ADMITTED_JOBS - activeCount);
+      if (slots === 0) return;
+
+      const queuedMaster = (this.db.prepare("select * from master_items where status = 'preparing' and removed = 0 and job_id is null order by order_key asc, rowid asc").all() as unknown as MasterRow[])
+        .map((row) => ({ table: 'master_items' as const, row: row as MasterRow | RequestRow }));
+      const queuedRequests = (this.db.prepare("select * from requests where status = 'preparing' and job_id is null order by order_key asc, rowid asc").all() as unknown as RequestRow[])
+        .map((row) => ({ table: 'requests' as const, row: row as MasterRow | RequestRow }));
+      const needMaster = !this.nextMaster(null, true) && queuedMaster.length > 0;
+      const prioritized = needMaster
+        ? [queuedMaster[0]!, ...queuedRequests, ...queuedMaster.slice(1)]
+        : [...queuedRequests, ...queuedMaster];
+      const toStart = prioritized.slice(0, slots);
+      if (!toStart.length) return;
+
+      let finishedAny = false;
+      await Promise.all(toStart.map(async ({ table, row }) => {
+        if (this.preparing.has(row.id)) return;
+        this.preparing.add(row.id);
+        try {
+          const jobId = await this.startJob(table, row);
+          if (jobId) {
+            if (await this.pollJob(table, { ...row, job_id: jobId })) finishedAny = true;
+          }
+        } finally {
+          this.preparing.delete(row.id);
+        }
+      }));
+      if (!finishedAny || prioritized.length <= toStart.length) return;
+    }
   }
 
   private async startJob(table: 'master_items' | 'requests', row: MasterRow | RequestRow): Promise<string | null> {
@@ -1250,6 +1439,9 @@ export class JukeboxService {
         return changes ? jobId : null;
       }, (value) => value);
     } catch (error) {
+      if (error instanceof PortError && error.details?.kind === 'worker_busy') {
+        return null;
+      }
       const technical = error instanceof PortError ? error.technical : true;
       this.transaction((tx) => {
         this.db.prepare(`update ${table} set prep_attempts = prep_attempts + 1 where id = ?`).run(row.id);
@@ -1261,14 +1453,15 @@ export class JukeboxService {
     }
   }
 
-  private async pollJob(table: 'master_items' | 'requests', row: MasterRow | RequestRow) {
+  private async pollJob(table: 'master_items' | 'requests', row: MasterRow | RequestRow): Promise<boolean> {
     let state: JobState;
     try {
       state = await this.media.job(row.job_id!);
     } catch {
-      return; // transient polling failure; try again next reconcile
+      return false; // transient polling failure; try again next reconcile
     }
-    if (state.status !== 'ready' && state.status !== 'failed') return;
+    if (state.status !== 'ready' && state.status !== 'failed') return false;
+    let finished = false;
     this.transaction((tx) => {
       const current = this.db.prepare(`select status, job_id, prep_attempts from ${table} where id = ?`).get(row.id) as
         { status: string; job_id: string | null; prep_attempts: number } | undefined;
@@ -1282,35 +1475,42 @@ export class JukeboxService {
             this.emit(tx, 'media.retrying', { entryId: row.id });
           } else {
             this.preparationFailed(tx, table, row.id, 'Prepared audio asset is incomplete or invalid');
+            finished = true;
           }
           return;
         }
         if (table === 'requests' && duration >= this.policy.requestMaxSec) {
           this.preparationFailed(tx, table, row.id, 'Prepared recording is six minutes or longer');
+          finished = true;
           return;
         }
         if (table === 'master_items' && duration > this.policy.masterMaxSec) {
           this.preparationFailed(tx, table, row.id, 'Prepared master recording exceeds four hours');
+          finished = true;
           return;
         }
         this.db.prepare(`update ${table} set status = 'ready', asset = ?, duration_sec = ?, error = null where id = ?`)
           .run(JSON.stringify(state.asset), duration, row.id);
         this.emit(tx, 'media.ready', { entryId: row.id });
+        finished = true;
       } else if (state.retryable && current.prep_attempts < this.policy.preparationAttempts) {
         this.db.prepare(`update ${table} set job_id = null where id = ?`).run(row.id);
         this.emit(tx, 'media.retrying', { entryId: row.id });
       } else {
         this.preparationFailed(tx, table, row.id, state.error);
+        finished = true;
       }
     }, () => undefined);
+    return finished;
   }
 
   private preparationFailed(tx: Tx, table: 'master_items' | 'requests', id: string, error: string) {
     if (table === 'requests') {
-      // Technical preparation failures refund the allowance like playback failures.
-      this.db.prepare("update requests set status = 'failed', refunded = 1, error = ?, finished_at = ? where id = ? and status = 'preparing'")
+      const row = this.request(id);
+      this.db.prepare("update requests set status = 'failed', error = ?, finished_at = ? where id = ? and status = 'preparing'")
         .run(error.slice(0, 300), tx.now, id);
-      this.emit(tx, 'request.failed', { entryId: id, refunded: true });
+      if (row) this.rebalanceRequestQueue(row.night_id);
+      this.emit(tx, 'request.failed', { entryId: id });
     } else {
       this.db.prepare("update master_items set status = 'failed', error = ? where id = ?").run(error.slice(0, 300), id);
       this.emit(tx, 'master.failed', { entryId: id });
@@ -1383,7 +1583,7 @@ export class JukeboxService {
       ? "status in ('preparing','ready','playing') or (finished_at is not null and finished_at > ?)"
       : "status in ('preparing','ready','playing') or (requester_key = ? and finished_at > ?)";
     const requestRows = night && nightRow
-      ? this.db.prepare(`select * from requests where night_id = ? and (${visible}) order by case status when 'playing' then 0 else 1 end, order_key`)
+      ? this.db.prepare(`select * from requests where night_id = ? and (${visible}) order by case status when 'playing' then 0 when 'ready' then 1 when 'preparing' then 1 else 2 end, order_key, rowid`)
         .all(...(isAdmin ? [nightRow.id, now - 3600_000] : [nightRow.id, identity?.key ?? '', now - 3600_000])) as unknown as RequestRow[]
       : [];
     const alerts: Alert[] = [];
@@ -1397,7 +1597,6 @@ export class JukeboxService {
       serverTime: now,
       role,
       night,
-      quotaEnabled: !!pb.quota_enabled,
       visualizer: {
         mode: pb.visualizer_mode,
         preset: pb.visualizer_preset,
@@ -1456,17 +1655,17 @@ export class JukeboxService {
       snapshot.bannedUsernames = (this.db.prepare('select username from banned_usernames order by username').all() as { username: string }[])
         .map((row) => row.username);
       snapshot.queueActivity = (this.db.prepare(`select seq, at, type, data from events
-        where type in ('master.added', 'request.submitted') and json_type(data, '$.username') = 'text'
+        where type in ('master.added', 'request.submitted', 'playlist.imported') and json_type(data, '$.username') = 'text'
         order by seq desc limit 12`).all() as { seq: number; at: number; type: string; data: string }[])
         .map(row => {
-          const data = JSON.parse(row.data) as { commandId?: string; username: string; title: string };
-          return { id: data.commandId ?? `event-${row.seq}`, at: row.at, username: data.username,
-            title: data.title, queue: row.type === 'master.added' ? 'master' as const : 'request' as const };
+          const data = JSON.parse(row.data) as { commandId?: string; username: string; title: string; queue?: 'master' | 'request' };
+          const queue = row.type === 'master.added'
+            ? 'master' as const
+            : row.type === 'playlist.imported' && data.queue === 'master'
+              ? 'master' as const
+              : 'request' as const;
+          return { id: data.commandId ?? `event-${row.seq}`, at: row.at, username: data.username, title: data.title, queue };
         });
-    }
-    if (identity && night?.status === 'open') {
-      const used = this.quotaUsed(night.id, identity.key);
-      snapshot.quota = { used, limit: this.policy.quotaPerNight, remaining: Math.max(0, this.policy.quotaPerNight - used) };
     }
     if (role === 'player') {
       const automatic = this.automaticDevice((actor as { deviceId: string }).deviceId);

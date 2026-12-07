@@ -27,7 +27,7 @@ export interface ErrorCopy {
 /** Exhaustive: adding a contract ErrorCode without wording here fails the type check. */
 const ERROR_COPY: Record<ErrorCode, Omit<ErrorCopy, 'retry' | 'body'> & { body: string }> = {
   BAD_REQUEST: { title: 'Invalid link', body: 'Paste a single track link and try again.', tone: 'error', blocksLink: false },
-  UNAUTHENTICATED: { title: 'Sign in first', body: 'Requests need your Purdue Hackers ID so the three-song limit is fair.', tone: 'warn', blocksLink: true },
+  UNAUTHENTICATED: { title: 'Sign in first', body: 'Requests need your Purdue Hackers ID so everyone gets a fair turn.', tone: 'warn', blocksLink: true },
   FORBIDDEN: { title: 'Not allowed', body: 'Your account can’t do that here.', tone: 'error', blocksLink: true },
   NOT_FOUND: { title: 'Not found', body: 'That item is gone. Refresh to see the current queue.', tone: 'warn', blocksLink: false },
   REVISION_CONFLICT: { title: 'The queue just changed', body: 'Check the link again and retry.', tone: 'warn', blocksLink: false },
@@ -42,7 +42,6 @@ const ERROR_COPY: Record<ErrorCode, Omit<ErrorCopy, 'retry' | 'body'> & { body: 
   NOT_READY: { title: 'Still loading', body: 'That item is still loading. Try again in a moment.', tone: 'warn', blocksLink: false },
   NIGHT_CLOSED: { title: 'Requests are closed', body: 'There is no open night right now. Ask an organizer, or try again when one starts.', tone: 'info', blocksLink: true },
   NIGHT_ALREADY_OPEN: { title: 'Night already open', body: 'A night session is already open.', tone: 'info', blocksLink: true },
-  QUOTA_EXCEEDED: { title: 'You’re out of requests', body: 'You’ve used all your requests for tonight. A new night starts with a fresh allowance.', tone: 'info', blocksLink: true },
   USERNAME_BANNED: { title: 'Requests are unavailable', body: 'This PH ID username cannot submit requests. Ask an organizer if you think this is a mistake.', tone: 'error', blocksLink: true },
   USERNAME_REQUIRED: { title: 'Sign in again', body: 'An organizer updated request access. Sign in again so your PH ID username can be checked.', tone: 'warn', blocksLink: true },
   DUPLICATE_REQUEST: { title: 'Already in the queue', body: 'That recording is already in the queue. Pick another song, or look for it in the list below.', tone: 'info', blocksLink: false },
@@ -134,19 +133,17 @@ export interface StatusCopy {
   label: string;
   detail: string;
   tone: 'wait' | 'live' | 'done' | 'problem';
-  /** Does this request still count toward the allowance, from the attendee's point of view? */
-  allowance: 'counts' | 'refunded' | 'counts-final';
 }
 
 export const STATUS_COPY: Record<RequestStatus, StatusCopy> = {
-  preparing: { label: 'Getting ready', detail: 'Fetching the audio. If it isn’t ready when a request turn arrives, it waits for the next one.', tone: 'wait', allowance: 'counts' },
-  ready: { label: 'In line', detail: 'Ready to play on a request turn.', tone: 'wait', allowance: 'counts' },
-  playing: { label: 'Playing now', detail: 'Currently playing.', tone: 'live', allowance: 'counts-final' },
-  played: { label: 'Played', detail: 'Finished playing.', tone: 'done', allowance: 'counts-final' },
-  failed: { label: 'Couldn’t play', detail: 'A technical problem stopped it. This one was refunded to your allowance.', tone: 'problem', allowance: 'refunded' },
-  removed: { label: 'Removed by an organizer', detail: 'Removed by an organizer. It still counts toward your three for tonight.', tone: 'problem', allowance: 'counts-final' },
-  skipped: { label: 'Skipped by an organizer', detail: 'Skipped while playing. It still counts toward your three for tonight.', tone: 'problem', allowance: 'counts-final' },
-  archived: { label: 'Night ended first', detail: 'The night ended before its turn. Allowances start fresh each night.', tone: 'problem', allowance: 'counts-final' },
+  preparing: { label: 'Getting ready', detail: 'Fetching the audio. If it isn’t ready when a request turn arrives, it waits for the next one.', tone: 'wait' },
+  ready: { label: 'In line', detail: 'Ready to play on a request turn.', tone: 'wait' },
+  playing: { label: 'Playing now', detail: 'Currently playing.', tone: 'live' },
+  played: { label: 'Played', detail: 'Finished playing.', tone: 'done' },
+  failed: { label: 'Couldn’t play', detail: 'A technical problem stopped it. Try requesting another track.', tone: 'problem' },
+  removed: { label: 'Removed by an organizer', detail: 'Removed by an organizer.', tone: 'problem' },
+  skipped: { label: 'Skipped by an organizer', detail: 'Skipped while playing.', tone: 'problem' },
+  archived: { label: 'Night ended first', detail: 'The night ended before its turn.', tone: 'problem' },
 };
 
 export const WAITING: ReadonlySet<RequestStatus> = new Set<RequestStatus>(['preparing', 'ready']);

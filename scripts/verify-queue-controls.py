@@ -214,7 +214,6 @@ def main():
         # 2. Play now interrupts the mix; the request ends natively; the mix resumes where it paused.
         request = cmd(attendee, 'request.submit', {'url': 'fixture:request'})['entryId']
         until(lambda: next(x for x in snap(admin)['requests'] if x['id'] == request)['status'] == 'ready', 60)
-        quota = snap(attendee)['quota']['used']
         pauses_before = len([x for x in player.execute_script('return window.playerSamples') if x['name'] == 'pause'])
         cmd(admin, 'request.playNow', {'entryId': request})
         until(lambda: snap()['nowPlaying']['kind'] == 'request' and audio(player)['duration'] < 10 and not audio(player)['paused'])
@@ -229,7 +228,6 @@ def main():
         assert abs(resumed - pause_sample) < .6
         s = snap()
         assert next(x for x in snap(admin)['requests'] if x['id'] == request)['status'] == 'played'
-        assert snap(attendee)['quota']['used'] == quota, 'Play now does not change allowance'
         assert abs(s['schedule']['periodStartedAt'] - s['serverTime']) < 8000, 'fresh interval after the turn'
         report['checks']['playNowCutsInAndMixResumesAtPausedAudio'] = True
 

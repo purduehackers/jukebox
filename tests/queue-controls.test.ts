@@ -75,7 +75,7 @@ test('link bound is 2048 characters on exactly master.add, request.preview and r
 
 // Play now
 
-test('Play now cuts in over a mix immediately, resumes at the actual paused position, then a fresh period; allowance untouched', async () => {
+test('Play now cuts in over a mix immediately, resumes at the actual paused position, then a fresh period', async () => {
   const h = harness();
   const p = await h.startNight([URLS.mix]);
   await submit(h, h.alice, URLS.r1);
@@ -83,7 +83,6 @@ test('Play now cuts in over a mix immediately, resumes at the actual paused posi
   await h.advance(3 * MIN, p);
   await p.sync('playing', 181.5);
   const masterLoad = p.desired()!.loadId;
-  const used = h.snap(h.alice).quota!.used;
   await h.ok(h.admin, 'request.playNow', { entryId: idOf(h, 'Request Two') }); // out of queue order, on purpose
   let s = h.snap();
   assert.equal(s.nowPlaying?.title, 'Request Two');
@@ -91,7 +90,6 @@ test('Play now cuts in over a mix immediately, resumes at the actual paused posi
   assert.equal(s.suspendedMaster?.positionSec, 181.5);
   await p.sync('playing', 0, { loadId: masterLoad, positionSec: 183.25 });
   assert.equal(h.snap().suspendedMaster?.positionSec, 183.25, 'actual paused position replaces the heartbeat');
-  assert.equal(h.snap(h.alice).quota!.used, used, 'no allowance change');
   await h.advance(200_000, p);
   await p.sync('ended', 200);
   s = h.snap();
@@ -351,7 +349,7 @@ test('a playing request is never cut off by a mode change; the new mode applies 
   assert.equal(s.schedule.periodStartedAt, h.clock.now(), 'auto: fresh interval');
 });
 
-test('technical failures still refund and the requests-only chain continues', async () => {
+test('technical failures advance and the requests-only chain continues', async () => {
   const h = harness();
   const p = await h.startNight([URLS.mix]);
   await submit(h, h.alice, URLS.r1);
@@ -361,10 +359,9 @@ test('technical failures still refund and the requests-only chain continues', as
   await p.sync('error', 0); // first failure: one bounded reload
   await p.sync('error', 0);
   assert.equal(status(h, 'Request One'), 'failed');
-  assert.equal(h.snap(h.alice).quota!.used, 0, 'refunded');
   assert.equal(h.snap().nowPlaying?.title, 'Request Two', 'chain continues');
   await h.ok(h.admin, 'request.remove', { entryId: idOf(h, 'Request Two') });
-  assert.equal(h.snap(h.bob).quota!.used, 1, 'admin removal is not refunded');
+  assert.equal(status(h, 'Request Two'), 'removed');
   assert.equal(h.snap().schedule.requestsIdle, true);
 });
 
@@ -424,7 +421,7 @@ test('closing a night while Requests only is playing a request archives it, rese
   assert.equal(s.schedule.phase, 'master');
   assert.equal(status(h, 'Request One'), 'archived', 'the playing request is archived, not chained');
   assert.equal(status(h, 'Request Two'), 'archived');
-  assert.equal(h.snap(h.alice).quota, undefined, 'closed night: no allowance shown');
+  assert.equal(h.snap(h.alice).requests.filter((r) => r.status === 'ready').length, 0);
 });
 
 test('opening a night resets a stale non-auto mode', async () => {
@@ -587,7 +584,7 @@ test('concurrent admins: two Play now commands start exactly one request; racing
 
 // migration
 
-test('a v3 database upgrades in place to the current schema keeping queue, quota, lease, suspended mix and period anchor', async () => {
+test('a v3 database upgrades in place to the current schema keeping queue, lease, suspended mix and period anchor', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'jukebox-v3-'));
   const dbPath = join(dir, 'state.sqlite3');
   const clock = new FakeClock();
@@ -631,7 +628,7 @@ test('a v3 database upgrades in place to the current schema keeping queue, quota
     assert.equal(s.suspendedMaster?.positionSec, 701.5);
     assert.equal(s.schedule.periodStartedAt, now - 6 * MIN);
     assert.equal(s.requests.filter((r) => r.status === 'ready').length, 1);
-    assert.equal(svc.snapshot(alice).quota?.used, 2, 'the refunded request is not counted');
+    assert.equal(svc.snapshot(alice).requests.filter((r) => r.mine && r.status === 'ready').length, 1);
     assert.equal(s.devices?.find((d) => d.id === 'dev-1')?.holdsLease, true);
     assert.equal((svc.db.prepare('select generation from playback').get() as { generation: number }).generation, 3,
       'migration preserves the stored generation');

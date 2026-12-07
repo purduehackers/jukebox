@@ -1,4 +1,4 @@
-import type { SourceRef } from '../contract/types.ts';
+import type { PlaylistKind, PlaylistRef, SourceRef } from '../contract/types.ts';
 
 export interface CatalogTrack {
   provider: 'spotify' | 'apple_music' | 'deezer';
@@ -11,8 +11,19 @@ export interface CatalogTrack {
   provenance?: string;
 }
 
+export interface CatalogPlaylist {
+  provider: 'spotify' | 'apple_music' | 'deezer';
+  kind: PlaylistKind;
+  itemId: string;
+  title: string | null;
+  totalCount: number;
+  truncated: boolean;
+  tracks: CatalogTrack[];
+}
+
 export interface CatalogPort {
   lookup(ref: SourceRef): Promise<CatalogTrack | null>;
+  lookupPlaylist?(ref: PlaylistRef, limit: number): Promise<CatalogPlaylist | null>;
 }
 
 export interface Candidate {

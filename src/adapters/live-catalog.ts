@@ -1,9 +1,9 @@
 // Catalogs supply metadata only. No preview audio, embeds, session tokens, or
 // arbitrary submitted URLs cross into the media pipeline.
-import type { SourceRef } from '../contract/types.ts';
+import type { PlaylistRef, SourceRef } from '../contract/types.ts';
 import { PortError } from '../core/ports.ts';
-import { canonicalizeUrl } from '../core/sources.ts';
-import type { CatalogPort, CatalogTrack } from './matching-core.ts';
+import { canonicalizePlaylistUrl, canonicalizeUrl } from '../core/sources.ts';
+import type { CatalogPlaylist, CatalogPort, CatalogTrack } from './matching-core.ts';
 
 type Config = { fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>; spotifyClientId?: string; spotifyClientSecret?: string; appleDeveloperToken?: string; timeoutMs?: number };
 const MAX_BYTES = 2 * 1024 * 1024;
@@ -64,6 +64,190 @@ export class LiveCatalog implements CatalogPort {
       }
       return track ? structuredClone(track) : null;
     } finally { this.active--; }
+  }
+
+  async lookupPlaylist(ref: PlaylistRef, limit = 50): Promise<CatalogPlaylist | null> {
+    const checked = canonicalizePlaylistUrl(ref.canonicalUrl);
+    if (checked.provider !== ref.provider || checked.kind !== ref.kind || checked.itemId !== ref.itemId || !['spotify', 'apple_music', 'deezer'].includes(ref.provider)) {
+      throw new PortError('INVALID_SOURCE', 'Invalid catalog playlist');
+    }
+    const clamped = Math.max(1, Math.min(50, Math.floor(limit)));
+    if (this.active >= 2) throw new PortError('SOURCE_UNAVAILABLE', 'Music catalog is busy; try again shortly.', true);
+    this.active++;
+    try {
+      if (checked.provider === 'spotify') return await this.spotifyPlaylist(checked, clamped);
+      if (checked.provider === 'deezer') return await this.deezerPlaylist(checked, clamped);
+      return await this.applePlaylist(checked, clamped);
+    } finally { this.active--; }
+  }
+
+  private async spotifyPlaylist(ref: PlaylistRef, limit: number): Promise<CatalogPlaylist | null> {
+    if (this.config.spotifyClientId || this.config.spotifyClientSecret) {
+      if (!this.config.spotifyClientId || !this.config.spotifyClientSecret) {
+        throw new PortError('SOURCE_UNSUPPORTED', 'Set both JUKEBOX_SPOTIFY_CLIENT_ID and JUKEBOX_SPOTIFY_CLIENT_SECRET, or remove both to use public track metadata.', false, { kind: 'catalog_configuration' });
+      }
+      const token = await this.spotifyToken();
+      const endpoint = ref.kind === 'playlist'
+        ? `https://api.spotify.com/v1/playlists/${ref.itemId}?fields=name,tracks(total,items(track(id,type,name,duration_ms,artists(name),album(name),external_ids(isrc))))`
+        : `https://api.spotify.com/v1/albums/${ref.itemId}`;
+      const result = await this.request(endpoint, { headers: { authorization: `Bearer ${token}` } });
+      if (result.status === 401) this.token = null;
+      if (result.status === 404) return null;
+      this.status(result.status, 'Spotify');
+      const body = parseJson(result.text);
+      const rawItems: any[] = Array.isArray(body.tracks?.items) ? body.tracks.items : [];
+      const totalCount = typeof body.tracks?.total === 'number' && Number.isInteger(body.tracks.total) ? body.tracks.total : rawItems.length;
+      const tracks: CatalogTrack[] = [];
+      for (const entry of rawItems.slice(0, limit)) {
+        const item = ref.kind === 'playlist' ? entry?.track : entry;
+        if (!item || typeof item !== 'object') continue;
+        if (ref.kind === 'playlist' && item.type && item.type !== 'track') continue;
+        if (typeof item.id !== 'string' || !/^[A-Za-z0-9]{22}$/.test(item.id)) continue;
+        try {
+          tracks.push(track(
+            { provider: 'spotify', itemId: item.id, canonicalUrl: `https://open.spotify.com/track/${item.id}` },
+            item.name, artistNames(item.artists), item.duration_ms, 'spotify_web_api',
+            item.album?.name ?? (ref.kind === 'album' ? body.name : undefined), item.external_ids?.isrc,
+          ));
+        } catch {
+          // skip malformed/local items
+        }
+      }
+      return {
+        provider: 'spotify', kind: ref.kind, itemId: ref.itemId,
+        title: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : null,
+        totalCount, truncated: totalCount > limit || rawItems.length > limit, tracks,
+      };
+    }
+    const result = await this.request(`https://open.spotify.com/embed/${ref.kind}/${ref.itemId}`);
+    if (result.status === 404) return null;
+    this.status(result.status, 'Spotify');
+    const embedded = /<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/.exec(result.text);
+    const entity = embedded ? parseJson(embedded[1]!).props?.pageProps?.state?.data?.entity : null;
+    if (!entity || entity.type !== ref.kind || entity.id !== ref.itemId || !Array.isArray(entity.trackList)) {
+      throw new PortError('SOURCE_UNSUPPORTED', 'Spotify public playlist metadata is unavailable or has changed. An organizer can configure JUKEBOX_SPOTIFY_CLIENT_ID and JUKEBOX_SPOTIFY_CLIENT_SECRET for the documented API.', false, { kind: 'catalog_configuration' });
+    }
+    const rawList: any[] = entity.trackList;
+    const totalCount = rawList.length;
+    const tracks: CatalogTrack[] = [];
+    for (const entry of rawList.slice(0, limit)) {
+      const uri = typeof entry?.uri === 'string' ? entry.uri : '';
+      const id = uri.startsWith('spotify:track:') ? uri.slice('spotify:track:'.length) : '';
+      if (!/^[A-Za-z0-9]{22}$/.test(id)) continue;
+      const artists = typeof entry.subtitle === 'string'
+        ? entry.subtitle.replace(/\u00a0/g, ' ').split(/,\s*/).map((s: string) => s.trim()).filter(Boolean)
+        : [];
+      try {
+        tracks.push(track(
+          { provider: 'spotify', itemId: id, canonicalUrl: `https://open.spotify.com/track/${id}` },
+          entry.title, artists, entry.duration, 'spotify_public_embed',
+        ));
+      } catch {
+        // skip unparseable entries
+      }
+    }
+    return {
+      provider: 'spotify', kind: ref.kind, itemId: ref.itemId,
+      title: typeof entity.name === 'string' && entity.name.trim() ? entity.name.trim()
+        : typeof entity.title === 'string' && entity.title.trim() ? entity.title.trim() : null,
+      totalCount, truncated: totalCount > limit, tracks,
+    };
+  }
+
+  private async deezerPlaylist(ref: PlaylistRef, limit: number): Promise<CatalogPlaylist | null> {
+    const result = await this.request(`https://api.deezer.com/${ref.kind}/${ref.itemId}`);
+    if (result.status === 404) return null;
+    this.status(result.status, 'Deezer');
+    const body = parseJson(result.text);
+    if (body.error) {
+      if (body.error.code === 800) return null;
+      throw new PortError('SOURCE_UNAVAILABLE', 'Deezer catalog is temporarily unavailable. Try again later.', true, { kind: 'catalog_unavailable' });
+    }
+    const rawTracks: any[] = Array.isArray(body.tracks?.data) ? body.tracks.data : [];
+    const totalCount = typeof body.nb_tracks === 'number' && Number.isInteger(body.nb_tracks) ? body.nb_tracks : rawTracks.length;
+    const tracks: CatalogTrack[] = [];
+    for (const item of rawTracks.slice(0, limit)) {
+      const id = item?.id !== undefined ? String(item.id) : '';
+      if (!/^\d{1,15}$/.test(id)) continue;
+      try {
+        tracks.push(track(
+          { provider: 'deezer', itemId: id, canonicalUrl: `https://www.deezer.com/track/${id}` },
+          item.title, [item.artist?.name], typeof item.duration === 'number' ? item.duration * 1000 : NaN,
+          'deezer_public_api', item.album?.title ?? (ref.kind === 'album' ? body.title : undefined), item.isrc,
+        ));
+      } catch {
+        // skip invalid entries
+      }
+    }
+    return {
+      provider: 'deezer', kind: ref.kind, itemId: ref.itemId,
+      title: typeof body.title === 'string' && body.title.trim() ? body.title.trim() : null,
+      totalCount, truncated: totalCount > limit || rawTracks.length > limit, tracks,
+    };
+  }
+
+  private async applePlaylist(ref: PlaylistRef, limit: number): Promise<CatalogPlaylist | null> {
+    const country = /^https:\/\/music\.apple\.com\/([a-z]{2})\//.exec(ref.canonicalUrl)?.[1] ?? 'us';
+    if (this.config.appleDeveloperToken) {
+      const kindPath = ref.kind === 'playlist' ? 'playlists' : 'albums';
+      const query = ref.kind === 'playlist' ? '?include=tracks' : '';
+      const result = await this.request(`https://api.music.apple.com/v1/catalog/${country}/${kindPath}/${ref.itemId}${query}`, {
+        headers: { authorization: `Bearer ${this.config.appleDeveloperToken}` },
+      });
+      if (result.status === 404) return null;
+      this.status(result.status, 'Apple Music');
+      const body = parseJson(result.text);
+      const container = Array.isArray(body.data) ? body.data[0] : null;
+      if (!container) return null;
+      const rawTracks: any[] = Array.isArray(container.relationships?.tracks?.data) ? container.relationships.tracks.data : [];
+      const tracks: CatalogTrack[] = [];
+      for (const song of rawTracks.slice(0, limit)) {
+        if (!song || song.type !== 'songs' || typeof song.id !== 'string' || !/^\d{1,15}$/.test(song.id)) continue;
+        const attrs = song.attributes;
+        if (!attrs || typeof attrs !== 'object') continue;
+        try {
+          tracks.push(track(
+            { provider: 'apple_music', itemId: song.id, canonicalUrl: `https://music.apple.com/${country !== 'us' ? country + '/' : ''}song/${song.id}` },
+            attrs.name, [attrs.artistName], attrs.durationInMillis, 'apple_music_api', attrs.albumName, attrs.isrc,
+          ));
+        } catch {
+          // skip invalid tracks
+        }
+      }
+      return {
+        provider: 'apple_music', kind: ref.kind, itemId: ref.itemId,
+        title: typeof container.attributes?.name === 'string' && container.attributes.name.trim() ? container.attributes.name.trim() : null,
+        totalCount: rawTracks.length, truncated: rawTracks.length > limit, tracks,
+      };
+    }
+    if (ref.kind === 'playlist') {
+      throw new PortError('SOURCE_UNSUPPORTED', 'Apple Music playlists require JUKEBOX_APPLE_MUSIC_DEVELOPER_TOKEN; Apple Music albums and single tracks work without a token.', false, { kind: 'catalog_configuration' });
+    }
+    const result = await this.request(`https://itunes.apple.com/lookup?id=${ref.itemId}&entity=song&country=${country}&limit=200`);
+    this.status(result.status, 'Apple Music');
+    const body = parseJson(result.text);
+    if (!Array.isArray(body.results)) throw malformed('Apple Music');
+    const collection = body.results.find((entry: any) => entry.wrapperType === 'collection');
+    const songs = body.results.filter((entry: any) => entry.wrapperType === 'track' && entry.kind === 'song');
+    if (songs.length === 0 && !collection) return null;
+    const tracks: CatalogTrack[] = [];
+    for (const song of songs.slice(0, limit)) {
+      const id = song.trackId !== undefined ? String(song.trackId) : '';
+      if (!/^\d{1,15}$/.test(id)) continue;
+      try {
+        tracks.push(track(
+          { provider: 'apple_music', itemId: id, canonicalUrl: `https://music.apple.com/${country !== 'us' ? country + '/' : ''}song/${id}` },
+          song.trackName, [song.artistName], song.trackTimeMillis, 'apple_itunes_lookup', song.collectionName,
+        ));
+      } catch {
+        // skip invalid tracks
+      }
+    }
+    return {
+      provider: 'apple_music', kind: 'album', itemId: ref.itemId,
+      title: typeof collection?.collectionName === 'string' && collection.collectionName.trim() ? collection.collectionName.trim() : null,
+      totalCount: songs.length, truncated: songs.length > limit, tracks,
+    };
   }
 
   private status(status: number, provider: string): void {

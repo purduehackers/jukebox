@@ -13,8 +13,6 @@ export const POLICY = {
   mixThresholdSec: 360,
   /** Requests must be strictly shorter than this. */
   requestMaxSec: 360,
-  /** Accepted submissions per PH ID per admin-managed night. */
-  quotaPerNight: 3,
   /** Paired player lease; renewed by every accepted report. */
   leaseMs: 15_000,
   /** Grace window after the last open display disconnects before auto-pausing (covers page reloads). */
@@ -30,6 +28,8 @@ export const POLICY = {
   masterFailureLimit: 2,
   pairingCodeMs: 10 * 60 * 1000,
   masterMaxSec: 4 * 60 * 60,
+  /** Maximum tracks imported from a single playlist/album link. */
+  playlistMaxItems: 50,
 } as const;
 
 export type Policy = { -readonly [K in keyof typeof POLICY]: number };
@@ -54,6 +54,15 @@ export type Provider = 'youtube' | 'soundcloud' | 'spotify' | 'apple_music' | 'd
 
 export interface SourceRef {
   provider: Provider;
+  itemId: string;
+  canonicalUrl: string;
+}
+
+export type PlaylistKind = 'playlist' | 'album';
+
+export interface PlaylistRef {
+  provider: Provider;
+  kind: PlaylistKind;
   itemId: string;
   canonicalUrl: string;
 }
@@ -103,9 +112,9 @@ export type RequestStatus =
   | 'ready'
   | 'playing'
   | 'played'
-  | 'failed' // technical failure; allowance refunded
-  | 'removed' // admin removal; not refunded
-  | 'skipped' // admin skip while playing; not refunded
+  | 'failed' // technical failure
+  | 'removed' // admin removal
+  | 'skipped' // admin skip while playing
   | 'archived'; // night ended before it played
 
 export interface MasterEntryView {
@@ -242,10 +251,6 @@ export interface Snapshot {
   bannedUsernames?: string[];
   /** Recent accepted queue additions, persisted and visible to admins only. */
   queueActivity?: QueueActivityEntry[];
-  /** Signed-in attendee only. */
-  quota?: { used: number; limit: number; remaining: number };
-  /** Whether the per-person request quota is enforced; admins can disable it (`quota.set`). */
-  quotaEnabled: boolean;
   /** Active display visualizer configuration (`visualizer.mode`, `visualizer.preset`). */
   visualizer: VisualizerState;
   /** Number of currently connected display players (SSE displays + live legacy lease). */
@@ -291,6 +296,8 @@ export interface CommandPayloads {
   'master.add': { url: string };
   'master.remove': { entryId: string };
   'master.move': { entryId: string; afterEntryId: string | null };
+  // Admin: playlist/album import into master or requests
+  'playlist.import': { url: string; queue: 'master' | 'request' };
   // Admin: request queue
   'request.remove': { entryId: string };
   'request.move': { entryId: string; afterEntryId: string | null };
@@ -304,8 +311,6 @@ export interface CommandPayloads {
   'queue.mode': { mode: QueueMode };
   'queue.interval': { periodMs: number | null };
   'queue.timer': { paused: boolean };
-  /** Absolute, idempotent toggle: when off, the per-person request quota is not enforced. */
-  'quota.set': { enabled: boolean };
   /** Absolute, idempotent display visualizer mode toggle. */
   'visualizer.mode': { mode: VisualizerMode };
   /** Pin a MilkDrop preset (or clear to null for auto-cycle), optionally bumping next nonce. */
@@ -319,7 +324,7 @@ export interface CommandPayloads {
   'requester.unban': { username: string };
   // Attendee
   'request.submit': { url: string; /** Reject (GUARD_MISMATCH) if the link now resolves to a different recording than previewed. */ expectRecordingKey?: string };
-  /** Read-only: resolve and judge a link without reserving allowance or touching the queue. */
+  /** Read-only: resolve and judge a link without touching the queue. */
   'request.preview': { url: string };
   // Unauthenticated holder of a pairing code
   'device.pair': { code: string };
@@ -350,9 +355,20 @@ export interface CommandResults {
   'device.pair': { deviceId: string; token: string };
   'display.connect': { deviceId: string; token: string; generation: number; expiresAt: number };
   'player.claim': { generation: number; expiresAt: number };
-  'request.submit': { entryId: string; quota: { used: number; limit: number; remaining: number } };
+  'request.submit': { entryId: string };
   'request.preview': PreviewResult;
   'master.add': { entryId: string };
+  'playlist.import': {
+    queue: 'master' | 'request';
+    playlistTitle: string | null;
+    entryIds: string[];
+    added: number;
+    skipped: number;
+    failed: number;
+    totalCount: number;
+    truncated: boolean;
+    errors: string[];
+  };
   'night.open': { nightId: string };
 }
 
@@ -361,7 +377,6 @@ export interface PreviewResult {
   match: MatchInfo | null;
   /** What `request.submit` would do right now. Not a reservation: it can change before submit. */
   verdict: { accepted: true } | { accepted: false; code: ErrorCode; message: string };
-  quota: { used: number; limit: number; remaining: number };
 }
 
 export type CommandResult<T extends CommandType> = T extends keyof CommandResults ? CommandResults[T] : Record<string, never>;
@@ -381,7 +396,6 @@ export type ErrorCode =
   | 'GUARD_MISMATCH'
   | 'NIGHT_CLOSED'
   | 'NIGHT_ALREADY_OPEN'
-  | 'QUOTA_EXCEEDED'
   | 'USERNAME_BANNED'
   | 'USERNAME_REQUIRED'
   | 'DUPLICATE_REQUEST'

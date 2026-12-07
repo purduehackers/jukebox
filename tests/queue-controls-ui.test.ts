@@ -54,16 +54,12 @@ test('Requests only is unavailable before the night starts', async () => {
   assert.match(out, /Start the night first/);
 });
 
-test('request quota toggle reflects the admin setting', async () => {
+test('queue controls do not render a request quota toggle', async () => {
   const h = harness();
   await h.startNight([URLS.mix]);
-  let out = controls(h.snap());
-  assert.match(out, /data-adm-quota-toggle="true"[^>]*aria-pressed="true"|aria-pressed="true"[^>]*data-adm-quota-toggle="true"/);
-  assert.match(text(out), /Disable request quota/);
-  await h.ok(h.admin, 'quota.set', { enabled: false });
-  out = controls(h.snap());
-  assert.match(out, /aria-pressed="false"/);
-  assert.match(text(out), /Enable request quota/);
+  const out = controls(h.snap());
+  assert.doesNotMatch(out, /data-adm-quota-toggle/);
+  assert.doesNotMatch(text(out), /request quota/i);
   await h.svc.close();
 });
 

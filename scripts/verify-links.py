@@ -113,7 +113,7 @@ def main():
             assert 'Ghost Funk Orchestra' in text and '4:34' in text, text
             add = admin.find_element(By.XPATH, "//button[starts-with(normalize-space(),'Add to queue')]")
             add.click()
-            until(lambda: snapshot(admin)['quota']['used'] == 1)
+            until(lambda: len(snapshot(admin)['requests']) == 1)
             request = until(lambda: next((r for r in snapshot(admin)['requests'] if r['status'] == 'ready'), None), 90)
             assert request['durationSec'] < 360
             report['checks']['spotifyUiSubmitPrepared'] = True
@@ -125,12 +125,12 @@ def main():
             assert 'Already' in text or 'already' in text, text
             duplicate = command(admin, 'request.submit', {'url': APPLE})
             assert duplicate['error']['code'] == 'DUPLICATE_REQUEST'
-            assert snapshot(admin)['quota']['used'] == 1
+            assert len(snapshot(admin)['requests']) == 1
             report['checks']['appleSameRecordingDuplicateNoCharge'] = True
             for url in [RADIO, SHARE]:
                 rejected = command(admin, 'request.submit', {'url': url})
                 assert rejected['error']['code'] == 'DURATION_REJECTED', rejected
-            assert snapshot(admin)['quota']['used'] == 1
+            assert len(snapshot(admin)['requests']) == 1
             playlist = command(admin, 'request.preview', {'url': 'https://www.youtube.com/playlist?list=RDyL-4oSQwzJI'})
             assert playlist['error']['code'] == 'SOURCE_UNSUPPORTED'
             report['checks']['reportedMixFullDurationNoChargeAndPlaylistRejected'] = True

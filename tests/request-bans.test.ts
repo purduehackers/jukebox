@@ -15,7 +15,7 @@ test('organizers can ban and unban normalized usernames; bans persist across res
   assert.equal(preview.ok, false);
   if (!preview.ok) assert.equal(preview.error.code, 'USERNAME_BANNED');
   assert.equal(h.snap(h.admin).requests.some((r) => r.id === prior.entryId), true, 'ban does not remove prior requests');
-  assert.equal(h.snap(h.alice).quota?.used, 1, 'rejection does not change quota');
+  assert.equal(h.snap(h.alice).requests.filter((r) => r.mine).length, 1, 'rejection does not add to queue');
 
   await h.svc.settle();
   h.restart();

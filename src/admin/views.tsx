@@ -9,6 +9,7 @@ import type {
   RefObject,
 } from 'react';
 import type {
+  CommandResult,
   MasterEntryView,
   QueueActivityEntry,
   QueueMode,
@@ -54,12 +55,12 @@ export interface Actions {
   closeNight(expectedRevision: number): Done;
   addMaster(url: string): Done;
   addRequest(url: string): Done;
+  importPlaylist(url: string, queue: 'master' | 'request'): Done;
   removeMaster(entryId: string, title: string): Done;
   moveMaster(entryId: string, afterEntryId: string | null, title: string): Done;
   setMode(mode: QueueMode): Done;
   setTimerPaused?(paused: boolean): Done;
   setInterval(periodMs: number | null): Done;
-  setQuota(enabled: boolean): Done;
   setVisualizerMode(mode: VisualizerMode): Done;
   setVisualizerPreset(preset: string | null, next?: boolean): Done;
   playNow(entryId: string, title: string): Done;
@@ -605,7 +606,7 @@ export function NowPlayingPanel({
               confirmId="skip-now"
               warning={
                 now.kind === 'request'
-                  ? 'Skips this request without refunding it; master music resumes.'
+                  ? 'Skips this request now; master music resumes.'
                   : 'Skips to the next master song. The request timer keeps going.'
               }
             />
@@ -812,11 +813,6 @@ export function QueueControls({
             {schedule.periodPausedAt == null ? 'Pause request timer' : 'Resume request timer'}
           </Button>
         )}
-        <Tip title={snapshot.quotaEnabled ? 'Each person gets 3 requests per night. Turn off for unlimited requests.' : 'Request quota is off: everyone can request without a limit.'}>
-          <Button variant="outline" data-adm-quota-toggle="true" aria-pressed={snapshot.quotaEnabled}>
-            {snapshot.quotaEnabled ? 'Disable request quota' : 'Enable request quota'}
-          </Button>
-        </Tip>
         <form className="adm-interval" data-adm-interval-form>
           <Field label="Request every" htmlFor="adm-interval">
             <div className="adm-interval-row">
@@ -1073,8 +1069,8 @@ export function RequestQueuePanel({
             confirmId={`request-remove:${r.id}`}
             warning={
               isPlaying
-                ? 'Stops this request now without refunding it; master music resumes.'
-                : 'Removes this request without refunding it.'
+                ? 'Stops this request now; master music resumes.'
+                : 'Removes this request from the queue.'
             }
           />
         </div>
@@ -1219,12 +1215,26 @@ export function AddBarStatus({
   blocked: boolean;
   target: 'master' | 'request' | null;
 }) {
+  const isPlaylist = lastAdd?.type === 'playlist.import';
+  const summary = lastAdd?.status === 'ok' && isPlaylist
+    ? (lastAdd.result as CommandResult<'playlist.import'> | undefined)
+    : undefined;
   return (
     <>
       {blocked && (
         <p className="adm-add-loading adm-small" role="status">
           <span className="adm-spinner" aria-hidden="true" />
-          Adding to {target === 'master' ? 'master' : 'requests'}…
+          {isPlaylist ? 'Importing playlist to' : 'Adding to'} {target === 'master' ? 'master' : 'requests'}…
+        </p>
+      )}
+      {summary && (
+        <p className="adm-small adm-dim" role="status" data-testid="playlist-summary">
+          Added {summary.added} song{summary.added === 1 ? '' : 's'}
+          {summary.playlistTitle ? ` from “${summary.playlistTitle}”` : ''} to{' '}
+          {summary.queue === 'master' ? 'master' : 'requests'}
+          {summary.truncated ? ` (first ${summary.entryIds.length + summary.skipped + summary.failed} of ${summary.totalCount})` : ''}
+          {summary.skipped ? `; ${summary.skipped} already queued` : ''}
+          {summary.failed ? `; ${summary.failed} unavailable` : ''}.
         </p>
       )}
       {lastAdd?.status === 'failed' && lastAdd.error && (
@@ -1258,7 +1268,13 @@ export function AddBar({
 }) {
   const pending = lastAdd?.status === 'pending';
   const blocked = pending || submitting !== null;
-  const target = pending ? (lastAdd.type === 'master.add' ? 'master' : 'request') : submitting;
+  const target = pending
+    ? lastAdd.type === 'master.add'
+      ? 'master'
+      : lastAdd.type === 'playlist.import'
+        ? ((lastAdd.payload as { queue?: 'master' | 'request' } | undefined)?.queue ?? 'master')
+        : 'request'
+    : submitting;
   const value = url.trim();
   return (
     <section className="adm-section" aria-labelledby="adm-queue">
@@ -1274,7 +1290,7 @@ export function AddBar({
             onSubmitMaster?.();
           }}
         >
-          <Field label="YouTube, SoundCloud, Spotify, Apple Music, or Deezer track link" htmlFor="adm-add-url">
+          <Field label="YouTube, SoundCloud, Spotify, Apple Music, or Deezer track or playlist link" htmlFor="adm-add-url">
             <div className="adm-add-row">
               <Input
                 id="adm-add-url"

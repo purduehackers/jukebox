@@ -545,6 +545,31 @@ class PrepareCompletenessTests(unittest.TestCase):
                         urllib.request.urlopen(base + ok_res['asset']['url'])
                     self.assertEqual(cm.exception.code, 404)
                     cm.exception.close()
+
+                    with urllib.request.urlopen(base + '/api/status') as r:
+                        status_body = json.loads(r.read())
+                    self.assertEqual(status_body['capabilities'].get('playlistExtract'), 1)
+
+                    pl_req = urllib.request.Request(
+                        base + '/api/playlist',
+                        data=json.dumps({'source': 'https://www.youtube.com/playlist?list=PLabc123', 'limit': 10}).encode(),
+                        headers={'Content-Type': 'application/json'},
+                        method='POST',
+                    )
+                    with patch('jukebox.server.extract_playlist_source', return_value={
+                        'source': 'https://www.youtube.com/playlist?list=PLabc123',
+                        'provider': 'youtube',
+                        'title': 'Mock Playlist',
+                        'totalCount': 1,
+                        'truncated': False,
+                        'items': [{'url': 'https://www.youtube.com/watch?v=yL-4oSQwzJI', 'title': 'Song', 'artist': 'Artist', 'durationSec': 180, 'recordingKey': 'youtube:yL-4oSQwzJI', 'thumbnail': None}],
+                        'skippedUnavailable': 0,
+                    }):
+                        with urllib.request.urlopen(pl_req) as r:
+                            self.assertEqual(r.status, 200)
+                            pl_body = json.loads(r.read())
+                        self.assertEqual(pl_body['title'], 'Mock Playlist')
+                        self.assertEqual(len(pl_body['items']), 1)
                 finally:
                     server.shutdown()
                     server.server_close()

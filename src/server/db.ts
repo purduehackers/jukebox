@@ -143,6 +143,10 @@ export const MIGRATIONS: string[] = [
   `alter table playback add column visualizer_mode text not null default 'soundbar' check(visualizer_mode in ('soundbar','milkdrop'));
    alter table playback add column visualizer_preset text;
    alter table playback add column visualizer_preset_nonce integer not null default 0;`,
+  // Fair per-user round-robin ordering and admin manual-pin tracking.
+  `alter table requests add column turn_seq integer;
+   alter table requests add column manual_order integer not null default 0;
+   alter table playback add column request_turn_seq integer not null default 0;`,
 ];
 
 export function openDatabase(path: string): Database {

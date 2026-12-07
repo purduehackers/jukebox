@@ -1,5 +1,5 @@
 // Replaceable boundaries. Scheduling never calls source tools or the browser directly.
-import type { AssetDescriptor, Identity, MediaPurpose, ResolvedSource, SourceRef } from '../contract/types.ts';
+import type { AssetDescriptor, Identity, MediaPurpose, PlaylistRef, ResolvedSource, SourceRef } from '../contract/types.ts';
 
 export interface Clock {
   now(): number;
@@ -20,11 +20,21 @@ export class PortError extends Error {
   }
 }
 
+export interface PlaylistResolution {
+  title: string | null;
+  totalCount: number;
+  truncated: boolean;
+  items: ResolvedSource[];
+  failed: number;
+  errors: string[];
+}
+
 /** Metadata/matching. Must not fetch arbitrary URLs; canonicalize checks only the provider host and content ID. */
 export interface SourcePort {
   canonicalize(url: string): SourceRef;
   /** Bounded metadata resolution of a playable audio-only recording. No media download. */
   resolve(ref: SourceRef, purpose: MediaPurpose): Promise<ResolvedSource>;
+  resolvePlaylist?(ref: PlaylistRef, purpose: MediaPurpose, limit: number): Promise<PlaylistResolution>;
 }
 
 export type JobState =

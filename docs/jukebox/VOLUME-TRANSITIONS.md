@@ -1,6 +1,6 @@
 # Master/request volume transitions
 
-The player changes only the audio element's volume; track selection, quota,
+The player changes only the audio element's volume; track selection,
 scheduling, and source preparation remain server-owned.
 
 ## Sequence

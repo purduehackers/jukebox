@@ -1,10 +1,10 @@
-import type { SourceRef } from '../contract/types.ts';
+import type { PlaylistRef, SourceRef } from '../contract/types.ts';
 import { PortError } from '../core/ports.ts';
 import type { SourcePort } from '../core/ports.ts';
 import { FakeSource } from './fakes.ts';
 import { MatchingSource } from './matching-source.ts';
-import { canonicalizeUrl } from '../core/sources.ts';
-import type { Candidate, CandidateSearchPort, CatalogPort, CatalogTrack } from './matching-core.ts';
+import { canonicalizePlaylistUrl, canonicalizeUrl } from '../core/sources.ts';
+import type { Candidate, CandidateSearchPort, CatalogPlaylist, CatalogPort, CatalogTrack } from './matching-core.ts';
 
 export const MATCHING_FIXTURE_URLS = {
   spotify: 'https://open.spotify.com/track/1OAFmguvHB2OI2AMYXpmyG',
@@ -63,13 +63,64 @@ export const FIXTURE_CANDIDATES: Record<string, Candidate[]> = {
   ],
 };
 
+export const MATCHING_FIXTURE_PLAYLISTS = {
+  spotify: 'https://open.spotify.com/playlist/1111111111111111111111',
+  deezer: 'https://www.deezer.com/playlist/908222972',
+  appleAlbum: 'https://music.apple.com/us/album/a-new-kind-of-love/1000000000000',
+} as const;
+
+export const FIXTURE_PLAYLISTS: CatalogPlaylist[] = [
+  {
+    provider: 'spotify',
+    kind: 'playlist',
+    itemId: '1111111111111111111111',
+    title: 'Hack Night Mixtape',
+    totalCount: 2,
+    truncated: false,
+    tracks: [FIXTURE_TRACKS[0]!, FIXTURE_TRACKS[5]!],
+  },
+  {
+    provider: 'deezer',
+    kind: 'playlist',
+    itemId: '908222972',
+    title: 'Deezer Fixture Playlist',
+    totalCount: 1,
+    truncated: false,
+    tracks: [FIXTURE_TRACKS[2]!],
+  },
+  {
+    provider: 'apple_music',
+    kind: 'album',
+    itemId: '1000000000000',
+    title: 'Apple Fixture Album',
+    totalCount: 1,
+    truncated: false,
+    tracks: [FIXTURE_TRACKS[1]!],
+  },
+];
+
 export class FixtureCatalog implements CatalogPort {
   private readonly records = new Map<string, CatalogTrack>();
-  constructor(tracks: CatalogTrack[] = FIXTURE_TRACKS) {
+  private readonly playlists = new Map<string, CatalogPlaylist>();
+  constructor(tracks: CatalogTrack[] = FIXTURE_TRACKS, playlists: CatalogPlaylist[] = FIXTURE_PLAYLISTS) {
     for (const track of tracks) this.records.set(canonicalUrlForTrack(track), track);
+    for (const pl of playlists) {
+      const url = pl.provider === 'spotify'
+        ? `https://open.spotify.com/${pl.kind}/${pl.itemId}`
+        : pl.provider === 'deezer'
+          ? `https://www.deezer.com/${pl.kind}/${pl.itemId}`
+          : `https://music.apple.com/${pl.kind}/${pl.itemId}`;
+      this.playlists.set(canonicalizePlaylistUrl(url).canonicalUrl, pl);
+    }
   }
   async lookup(ref: SourceRef): Promise<CatalogTrack | null> {
     return this.records.get(ref.canonicalUrl) ?? null;
+  }
+  async lookupPlaylist(ref: PlaylistRef, limit: number): Promise<CatalogPlaylist | null> {
+    const pl = this.playlists.get(ref.canonicalUrl);
+    if (!pl) return null;
+    const tracks = pl.tracks.slice(0, limit);
+    return { ...pl, tracks, truncated: pl.totalCount > limit };
   }
 }
 
@@ -85,6 +136,9 @@ export class FixtureCandidateSearch implements CandidateSearchPort {
 
 export class UnconfiguredCatalog implements CatalogPort {
   async lookup(_ref: SourceRef): Promise<never> {
+    throw new PortError('SOURCE_UNSUPPORTED', 'Catalog-service matching is not configured on this server (it needs catalog credentials)');
+  }
+  async lookupPlaylist(_ref: PlaylistRef, _limit: number): Promise<never> {
     throw new PortError('SOURCE_UNSUPPORTED', 'Catalog-service matching is not configured on this server (it needs catalog credentials)');
   }
 }

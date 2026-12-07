@@ -176,7 +176,7 @@ test('admin, attendee, and paired player share one durable state over HTTP; rest
   const after = await admin.snapshot();
   assert.equal(after.revision, before.revision);
   assert.deepEqual(after.requests, before.requests);
-  assert.equal((await attendee.snapshot()).quota?.used, 1);
+  assert.equal((await attendee.snapshot()).requests.filter((r) => r.mine).length, 1);
   const again = await display.command('player.report', { generation: claim.generation, epoch: desired.epoch, loadId: desired.loadId, status: 'playing', positionSec: 5 });
   assert.ok(again.body.ok, 'lease survives a quick service restart');
   // Revoked device tokens are rejected at the transport.

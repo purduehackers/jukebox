@@ -3,6 +3,7 @@
 // (client:load): the gate/loading states are server-rendered, the console hydrates in place.
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { QueueMode, Snapshot, VisualizerMode } from '../contract/types.ts';
+import { isPlaylistUrl } from '../core/sources.ts';
 import { Button } from '../components/ph/button.tsx';
 import { Card } from '../components/ph/card.tsx';
 import { DitheredSoup } from '../shared/DitheredSoup.tsx';
@@ -121,6 +122,8 @@ export function AdminPage() {
       closeNight: (expectedRevision) => runner.run('End night', 'night.close', {}, { expectedRevision }),
       addMaster: (url) => runner.run(`Add to master: ${url}`, 'master.add', { url }),
       addRequest: (url) => runner.run(`Add to requests: ${url}`, 'request.submit', { url }),
+      importPlaylist: (url, queue) =>
+        runner.run(`Import playlist to ${queue === 'master' ? 'master' : 'requests'}: ${url}`, 'playlist.import', { url, queue }),
       removeMaster: (entryId, title) => runner.run(`Remove “${title}” from master`, 'master.remove', { entryId }),
       moveMaster: (entryId, afterEntryId, title) => runner.run(`Move “${title}”`, 'master.move', { entryId, afterEntryId }),
       setMode: (mode) =>
@@ -137,8 +140,6 @@ export function AdminPage() {
           'queue.interval',
           { periodMs },
         ),
-      setQuota: (enabled) =>
-        runner.run(enabled ? 'Enable request quota' : 'Disable request quota', 'quota.set', { enabled }),
       setVisualizerMode: (mode) =>
         runner.run(
           `Visualizer: ${mode === 'milkdrop' ? 'MilkDrop' : 'Soundbar'}`,
@@ -286,11 +287,16 @@ export function AdminPage() {
   const submitAdd = (next: 'master' | 'request') => {
     if (!actions) return;
     const value = addUrl.trim();
-    const adds = intents.filter((i) => i.type === 'master.add' || i.type === 'request.submit');
+    const adds = intents.filter((i) => i.type === 'master.add' || i.type === 'request.submit' || i.type === 'playlist.import');
     const lastAdd = adds.find((i) => i.status === 'pending') ?? adds[0] ?? null;
     if (!value || lastAdd?.status === 'pending' || addSubmitting !== null) return;
     setAddSubmitting(next);
-    void (next === 'master' ? actions.addMaster(value) : actions.addRequest(value))
+    const pending = isPlaylistUrl(value)
+      ? actions.importPlaylist(value, next)
+      : next === 'master'
+        ? actions.addMaster(value)
+        : actions.addRequest(value);
+    void pending
       .then((intent) => {
         if (intent.status === 'ok') setAddUrl('');
       })
@@ -445,10 +451,6 @@ export function AdminPage() {
       void actions.setTimerPaused?.(snapshot.schedule.periodPausedAt == null);
       return;
     }
-    if (target.closest('[data-adm-quota-toggle]')) {
-      void actions.setQuota(!snapshot.quotaEnabled);
-      return;
-    }
     const visBtn = target.closest<HTMLElement>('[data-adm-visualizer]');
     if (visBtn?.dataset.admVisualizer) {
       const next = visBtn.dataset.admVisualizer as VisualizerMode;
@@ -555,7 +557,7 @@ export function AdminPage() {
     );
   }
 
-  const adds = intents.filter((i) => i.type === 'master.add' || i.type === 'request.submit');
+  const adds = intents.filter((i) => i.type === 'master.add' || i.type === 'request.submit' || i.type === 'playlist.import');
   const lastAdd = adds.find((i) => i.status === 'pending') ?? adds[0] ?? null;
   const accessName = live.access.state === 'admin' ? live.access.name : 'organizer';
 

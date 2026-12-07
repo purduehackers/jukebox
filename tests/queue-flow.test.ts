@@ -35,7 +35,7 @@ async function checked(flow: RequestFlow, url: string) {
   return flow.snapshot;
 }
 
-test('new user: check shows the recording and verdict, submit spends exactly one request, status follows the queue', async () => {
+test('new user: check shows the recording and verdict, submit enqueues one request, status follows the queue', async () => {
   const h = harness();
   await h.startNight();
   h.media.autoReady = false;
@@ -44,11 +44,11 @@ test('new user: check shows the recording and verdict, submit spends exactly one
   assert.equal(state.phase, 'previewed');
   assert.equal(state.preview?.source.title, 'Request One');
   assert.deepEqual(state.preview?.verdict, { accepted: true });
-  assert.equal(h.snap(h.alice).quota?.used, 0, 'preview reserves nothing');
+  assert.equal(h.snap(h.alice).requests.length, 0, 'preview reserves nothing');
 
   await flow.submit();
   assert.equal(flow.snapshot.phase, 'submitted');
-  assert.deepEqual(flow.snapshot.submitted?.quota, { used: 1, limit: 3, remaining: 2 });
+  assert.ok(flow.snapshot.submitted?.entryId);
   assert.equal(h.snap(h.alice).requests.find((r) => r.mine)?.status, 'preparing');
   await h.svc.reconcile();
   assert.equal(h.snap(h.alice).requests.find((r) => r.mine)?.status, 'preparing', 'visible as getting ready until the audio is prepared');
@@ -59,7 +59,7 @@ test('new user: check shows the recording and verdict, submit spends exactly one
   assert.equal(mine.sourceUrl, 'https://www.youtube.com/watch?v=REQreqreq01', 'canonical link is kept, share parameter dropped');
 });
 
-test('double tap and lost response: one command ID, one charge', async () => {
+test('double tap and lost response: one command ID, one entry', async () => {
   const h = harness();
   await h.startNight();
   const log: { commandId: string; type: string }[] = [];
@@ -81,15 +81,14 @@ test('double tap and lost response: one command ID, one charge', async () => {
   assert.equal(log.filter((l) => l.type === 'request.submit').length, 1, 'second tap joined the first');
   assert.equal(flow.snapshot.phase, 'previewed', 'retryable failure keeps the preview');
   assert.equal(describeError(flow.snapshot.error!).retry, true);
-  assert.equal(h.snap(h.alice).quota?.used, 1, 'the server did apply the first attempt');
+  assert.equal(h.snap(h.alice).requests.filter((r) => r.mine).length, 1, 'the server did apply the first attempt');
 
   await flow.submit(); // user taps again: same commandId, server replays
   const submits = log.filter((l) => l.type === 'request.submit');
   assert.equal(submits.length, 2);
   assert.equal(submits[0]!.commandId, submits[1]!.commandId);
   assert.equal(flow.snapshot.phase, 'submitted');
-  assert.equal(h.snap(h.alice).quota?.used, 1, 'replay did not charge again');
-  assert.equal(h.snap(h.alice).requests.filter((r) => r.mine).length, 1);
+  assert.equal(h.snap(h.alice).requests.filter((r) => r.mine).length, 1, 'replay did not enqueue again');
 });
 
 test('reload mid-submit resumes the same intent from the retry store', async () => {
@@ -119,70 +118,26 @@ test('reload mid-submit resumes the same intent from the retry store', async () 
   assert.equal(store.value, null, 'final answer clears the intent');
 });
 
-test('returning user: allowance carries over, runs out at three, and a new night starts fresh', async () => {
+test('returning user: can submit unlimited songs across page loads, and a new night starts fresh', async () => {
   const h = harness();
   await h.startNight();
-  for (const url of [URLS.r1, URLS.r2]) {
+  for (const url of [URLS.r1, URLS.r2, URLS.r3, URLS.r4]) {
     const flow = new RequestFlow(sender(h, h.alice));
     await checked(flow, url);
     await flow.submit();
     assert.equal(flow.snapshot.phase, 'submitted');
   }
-  // "Returning": a fresh page load sees the allowance from the server, not browser storage.
-  assert.deepEqual(h.snap(h.alice).quota, { used: 2, limit: 3, remaining: 1 });
-  const third = new RequestFlow(sender(h, h.alice));
-  await checked(third, URLS.r3);
-  await third.submit();
-  const fourth = new RequestFlow(sender(h, h.alice));
-  const state = await checked(fourth, URLS.r4);
-  assert.equal(state.error?.code, 'QUOTA_EXCEEDED');
-  assert.match(describeError(state.error!).title, /out of requests/i);
-  assert.equal(state.preview, null);
+  assert.equal(h.snap(h.alice).requests.filter((r) => r.mine).length, 4);
 
   await h.ok(h.admin, 'night.close', {});
-  assert.equal((await checked(new RequestFlow(sender(h, h.alice)), URLS.r4)).error?.code, 'NIGHT_CLOSED');
+  assert.equal((await checked(new RequestFlow(sender(h, h.alice)), URLS.almost)).error?.code, 'NIGHT_CLOSED');
   await h.ok(h.admin, 'night.open', {});
-  assert.deepEqual(h.snap(h.alice).quota, { used: 0, limit: 3, remaining: 3 });
+  assert.equal(h.snap(h.alice).requests.length, 0);
   const fresh = new RequestFlow(sender(h, h.alice));
   assert.equal((await checked(fresh, URLS.r4)).phase, 'previewed');
 });
 
-test('admin can disable the request quota: unlimited submits, flag in snapshot, persists across restart, re-enables', async () => {
-  const h = harness();
-  try {
-    await h.startNight();
-    assert.equal(h.snap(h.alice).quotaEnabled, true);
-    for (const url of [URLS.r1, URLS.r2, URLS.r3]) {
-      const flow = new RequestFlow(sender(h, h.alice));
-      await checked(flow, url);
-      await flow.submit();
-      assert.equal(flow.snapshot.phase, 'submitted');
-    }
-    assert.equal((await checked(new RequestFlow(sender(h, h.alice)), URLS.r4)).error?.code, 'QUOTA_EXCEEDED');
-
-    await h.ok(h.admin, 'quota.set', { enabled: false });
-    assert.equal(h.snap(h.alice).quotaEnabled, false);
-    const fourth = new RequestFlow(sender(h, h.alice));
-    assert.equal((await checked(fourth, URLS.r4)).phase, 'previewed', 'preview no longer rejects on quota');
-    await fourth.submit();
-    assert.equal(fourth.snapshot.phase, 'submitted');
-    assert.equal(h.snap(h.alice).quota?.used, 4, 'counting continues while unlimited, so re-enabling blocks immediately');
-
-    await h.svc.reconcile();
-    h.restart();
-    assert.equal(h.snap(h.alice).quotaEnabled, false, 'the setting is durable across restarts');
-    const bobFlow = new RequestFlow(sender(h, h.bob));
-    await checked(bobFlow, URLS.almost);
-    await bobFlow.submit();
-    assert.equal(bobFlow.snapshot.phase, 'submitted');
-
-    await h.ok(h.admin, 'quota.set', { enabled: true });
-    assert.equal(h.snap(h.alice).quotaEnabled, true);
-    assert.equal((await checked(new RequestFlow(sender(h, h.alice)), URLS.song)).error?.code, 'QUOTA_EXCEEDED');
-  } finally { h.svc.close(); }
-});
-
-test('a night spanning local midnight keeps one allowance; only the admin session resets it', async () => {
+test('a night spanning local midnight keeps the open queue; only the admin session resets it', async () => {
   const h = harness();
   await h.startNight();
   const local = (ms: number) => new Date(ms).toLocaleString('en-US', { timeZone: 'America/Indiana/Indianapolis', hour12: false });
@@ -196,16 +151,15 @@ test('a night spanning local midnight keeps one allowance; only the admin sessio
   }
   await h.advance(60 * MIN); // 00:50 next local day
   assert.notEqual(local(h.clock.now()).slice(0, 10), startDay, 'crossed local midnight');
-  assert.deepEqual(h.snap(h.alice).quota, { used: 2, limit: 3, remaining: 1 }, 'midnight does not reset');
+  assert.equal(h.snap(h.alice).requests.filter((r) => r.mine).length, 2, 'midnight does not clear requests');
   const late = new RequestFlow(sender(h, h.alice));
   await checked(late, URLS.r3);
   await late.submit();
   assert.equal(late.snapshot.phase, 'submitted');
-  assert.equal((await checked(new RequestFlow(sender(h, h.alice)), URLS.r4)).error?.code, 'QUOTA_EXCEEDED');
   assert.equal(h.snap(h.alice).night?.status, 'open');
   await h.ok(h.admin, 'night.close', {});
   await h.ok(h.admin, 'night.open', {});
-  assert.equal(h.snap(h.alice).quota?.remaining, 3, 'the admin-managed session reset it');
+  assert.equal(h.snap(h.alice).requests.length, 0, 'the admin-managed session archived the previous night');
 });
 
 test('unsupported and malicious links are rejected before any resolver work and spend nothing', async () => {
@@ -243,7 +197,7 @@ test('unsupported and malicious links are rejected before any resolver work and 
     assert.notEqual(flow.snapshot.phase, 'submitted', url);
   }
   assert.equal(h.source.resolveCalls, resolvedBefore, 'nothing was resolved or fetched for any of them');
-  assert.equal(h.snap(h.alice).quota?.used, 0);
+  assert.equal(h.snap(h.alice).requests.length, 0);
   // Fragments and unknown tracking params are discarded context: the ID alone decides.
   for (const url of ['https://youtu.be/REQreqreq01#evil', 'https://music.youtube.com/watch?v=REQreqreq01&si=x&drli=1']) {
     assert.equal(canonicalizeUrl(url).canonicalUrl, 'https://www.youtube.com/watch?v=REQreqreq01', url);
@@ -262,7 +216,7 @@ test('overlong item: the preview shows it but offers no submit; a forced submit 
   await flow.submit(); // the page hides this button; the controller also refuses
   assert.equal(flow.snapshot.phase, 'previewed');
   await h.fails('DURATION_REJECTED', h.alice, 'request.submit', { url: URLS.long });
-  assert.equal(h.snap(h.alice).quota?.used, 0);
+  assert.equal(h.snap(h.alice).requests.length, 0);
   assert.equal((await checked(new RequestFlow(sender(h, h.alice)), URLS.almost)).preview?.verdict.accepted, true, '359.999 s is allowed');
 });
 
@@ -279,13 +233,13 @@ test('mismatched version: if the link resolves differently at submit, nothing is
   assert.equal(view().error?.code, 'GUARD_MISMATCH');
   assert.equal(view().phase, 'idle', 'user must look again');
   assert.equal(view().preview, null);
-  assert.equal(h.snap(h.alice).quota?.used, 0);
+  assert.equal(h.snap(h.alice).requests.length, 0);
   await flow.check();
   assert.notEqual(view().preview?.source.recordingKey, shown);
   assert.equal(view().preview?.source.title, 'Request One (Live)');
 });
 
-test('admin removal is not refunded; preparation and playback failures are; the page copy says so', async () => {
+test('admin removal and playback failures update status cleanly; the page copy matches', async () => {
   const h = harness();
   const p = await h.startNight();
   for (const url of [URLS.r1, URLS.r2, URLS.r3]) {
@@ -299,18 +253,16 @@ test('admin removal is not refunded; preparation and playback failures are; the 
   const second = entries.find((e) => e.title === 'Request Two')!;
   await h.ok(h.admin, 'request.remove', { entryId: second.id });
   assert.equal(h.snap(h.alice).requests.find((r) => r.id === second.id)?.status, 'removed');
-  assert.equal(h.snap(h.alice).quota?.used, 3, 'removal is not refunded');
-  assert.equal(STATUS_COPY.removed.allowance, 'counts-final');
+  assert.equal(STATUS_COPY.removed.label, 'Removed by an organizer');
 
-  // Playback failure of the request that plays: retried once, then refunded.
+  // Playback failure of the request that plays: retried once, then marked failed.
   await h.advance(15 * MIN, p);
   assert.equal(h.snap().nowPlaying?.title, 'Request One');
   await p.sync('error', 0);
   await p.sync('error', 0);
   const after = h.snap(h.alice);
   assert.equal(after.requests.find((r) => r.title === 'Request One')?.status, 'failed');
-  assert.equal(after.quota?.used, 2, 'failed playback refunded');
-  assert.equal(STATUS_COPY.failed.allowance, 'refunded');
+  assert.equal(STATUS_COPY.failed.label, 'Couldn’t play');
 });
 
 test('two clients see the same queue: public order/status match, "mine" differs, admin sees requesters', async () => {

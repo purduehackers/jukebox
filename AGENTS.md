@@ -27,10 +27,12 @@
   master interval (configurable 1–120 min). Elapsed time counts during pauses
   and buffering; seeks do not move the period timer; empty turns reset the
   interval.
-- **Requests & quota:** Attendees sign in with Purdue Hackers ID (3 requests per
-  admin-managed night session when quota is enabled, strictly < 360 s). Accepted
-  submissions count toward quota; technical preparation/playback failures refund
-  automatically.
+- **Requests & fair ordering:** Attendees sign in with Purdue Hackers ID (unlimited
+  requests per admin-managed night session, strictly < 360 s, single tracks only).
+  Waiting requests are ordered round-robin across requesters so one user's songs do
+  not play back-to-back ahead of other waiting users (unless an organizer reorders
+  them). Organizers may also import playlists/albums into master or requests
+  (capped at 50 tracks per import).
 - **Display visuals:** Keep the Hack Night dashboard fonts, token colors, borders,
   and audio-reactive dithered soundbar (`docs/jukebox/references/soundbar-display-settings-2026-11-09.json`),
   with the sketch layout (`docs/jukebox/references/display-sketch.png`).

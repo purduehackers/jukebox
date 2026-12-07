@@ -305,7 +305,7 @@ def main():
         cmd(admin, 'playback.pause')
         until(lambda: audio(player)['paused'] and snap()['playback']['confirmation']=='confirmed')
         request_position = audio(player)['time']
-        quota = snap(attendee)['quota']['used']
+        req_count = len(snap(attendee)['requests'])
         player.refresh()
         until(lambda: audio(player)['generation'], 25)
         until(lambda: audio(player)['duration']==8)
@@ -313,7 +313,7 @@ def main():
         cmd(admin, 'playback.play')
         playing(player, 'request')
         playing(player, 'master')
-        assert snap(attendee)['quota']['used']==quota
+        assert len(snap(attendee)['requests'])==req_count
         report['checks']['normalSongEndedBeforeRequest'] = True
         report['checks']['refreshMidRequestRestoredWithoutDoubleCharge'] = True
         print('Passed normal song and mid-request refresh', flush=True)
@@ -333,7 +333,7 @@ def main():
             due()
             until(lambda: next(x for x in snap(admin)['requests'] if x['id']==failed)['status']=='failed', 25)
             playing(player, 'master')
-            assert snap(attendee)['quota']['used']==quota
+            assert next(x for x in snap(attendee)['requests'] if x['id']==failed)['status']=='failed'
             errors=admin.execute_async_script("fetch('/api/v1/events?after=0').then(r=>r.json()).then(arguments[0])")['events']
             assert len([e for e in errors if e['type']=='player.error' and e['data'].get('entryId')==failed])==2
         finally:

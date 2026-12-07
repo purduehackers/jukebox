@@ -110,9 +110,8 @@ export function QueuePage() {
             <Account name={name} />
             {!open ? <Closed night={snapshot.night} /> : (
               <>
-                <Allowance quota={snapshot.quota} enabled={snapshot.quotaEnabled} />
                 <NextRequestTimer snapshot={snapshot} nowServer={nowServer} />
-                <RequestForm flow={flow} state={state} remaining={snapshot.quotaEnabled ? snapshot.quota?.remaining ?? 0 : Number.POSITIVE_INFINITY} />
+                <RequestForm flow={flow} state={state} />
               </>
             )}
             <MyRequests entries={mine} />
@@ -159,22 +158,6 @@ function Closed({ night }: { night: Snapshot['night'] }) {
   );
 }
 
-function Allowance({ quota, enabled }: { quota: Snapshot['quota']; enabled: boolean }) {
-  if (!quota || !enabled) return null;
-  return (
-    <section className="flex items-center gap-3 border border-border bg-card px-4 py-3" aria-label="Your allowance tonight">
-      <div className="flex gap-1.5" aria-hidden="true">
-        {Array.from({ length: quota.limit }, (_, i) => (
-          <span key={i} className={i < quota.remaining ? 'size-4 border border-primary bg-primary' : 'size-4 border border-input'} />
-        ))}
-      </div>
-      <p>
-        <strong>{quota.remaining}</strong> of {quota.limit} requests left tonight
-      </p>
-    </section>
-  );
-}
-
 export function NextRequestTimer({ snapshot, nowServer }: { snapshot: Snapshot; nowServer: number }) {
   const timer = masterRequestTimer(snapshot, nowServer);
   if (!timer) return null;
@@ -196,11 +179,10 @@ export function NextRequestTimer({ snapshot, nowServer }: { snapshot: Snapshot; 
   );
 }
 
-function RequestForm({ flow, state, remaining }: { flow: RequestFlow; state: FlowState; remaining: number }) {
+function RequestForm({ flow, state }: { flow: RequestFlow; state: FlowState }) {
   const busy = state.phase === 'checking' || state.phase === 'submitting';
   const copy = state.error ? describeError(state.error) : null;
   const disambiguation = state.error?.code === 'SOURCE_UNAVAILABLE' ? readDisambiguation(state.error.details) : null;
-  const exhausted = remaining === 0 && state.phase !== 'submitted';
 
   if (state.phase === 'submitted' && state.submitted) {
     return (
@@ -233,12 +215,12 @@ function RequestForm({ flow, state, remaining }: { flow: RequestFlow; state: Flo
             spellCheck={false}
             placeholder="https://…"
             value={state.url}
-            disabled={exhausted || state.phase === 'submitting'}
+            disabled={state.phase === 'submitting'}
             onChange={(event) => flow.setUrl(event.target.value)}
           />
         </Field>
         <div className="flex flex-wrap gap-2">
-          <Button className="q-touch" type="submit" disabled={busy || exhausted || state.url.trim() === ''}>
+          <Button className="q-touch" type="submit" disabled={busy || state.url.trim() === ''}>
             {state.phase === 'checking' ? 'Searching…' : 'Search'}
           </Button>
           {(state.url || state.error || state.preview) && (
@@ -247,13 +229,11 @@ function RequestForm({ flow, state, remaining }: { flow: RequestFlow; state: Flo
         </div>
       </form>
 
-      {exhausted && <Notice tone="info">You’ve used all your requests tonight.</Notice>}
-
       {copy && !disambiguation && (
         <Notice tone={copy.tone} role="alert">
           <strong>{copy.title}</strong>
           <p>{copy.body}</p>
-          {copy.retry && state.phase === 'previewed' && <p>Tap “Add to queue” again to retry; it won’t be counted twice.</p>}
+          {copy.retry && state.phase === 'previewed' && <p>Tap “Add to queue” again to retry; it won’t be added twice.</p>}
         </Notice>
       )}
 

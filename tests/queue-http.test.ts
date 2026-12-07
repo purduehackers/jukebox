@@ -93,7 +93,7 @@ test('two attendees and an organizer share one queue over HTTP; preview is read-
     assert.ok((await admin.command('night.open', {})).ok);
     const [aliceStream, bobStream, adminStream] = [alice.stream(), bob.stream(), admin.stream()];
     streams.push(aliceStream, bobStream, adminStream);
-    await aliceStream.until((s) => s.quota?.remaining === 3);
+    await aliceStream.until((s) => s.night?.status === 'open');
 
     const revision = service.revision();
     const preview = await alice.command('request.preview', { url: MATCHING_FIXTURE_URLS.spotify });
@@ -111,7 +111,7 @@ test('two attendees and an organizer share one queue over HTTP; preview is read-
     const retry = await alice.command('request.submit', { url: MATCHING_FIXTURE_URLS.spotify, expectRecordingKey: preview.result.source.recordingKey }, id);
     assert.ok(first.ok && retry.ok);
     assert.equal(retry.replayed, true);
-    assert.deepEqual(retry.result.quota, { used: 1, limit: 3, remaining: 2 });
+    assert.equal(retry.result.entryId, first.result.entryId);
     await service.reconcile();
 
     const seenByAlice = await aliceStream.until((s) => s.requests.some((r) => r.status === 'ready'));
@@ -124,7 +124,7 @@ test('two attendees and an organizer share one queue over HTTP; preview is read-
     assert.equal(seenByBob.requests[0]!.mine, undefined);
     assert.equal(seenByBob.requests[0]!.sourceUrl, undefined, 'others’ links are not exposed');
     assert.equal(seenByAdmin.requests[0]!.requester, 'alice');
-    assert.equal(seenByBob.quota?.used, 0);
+    assert.equal(seenByBob.requests.filter((r) => r.mine).length, 0);
 
     // Same recording by another link/person: rejected as a duplicate at preview verdict and submit.
     const dup = await bob.command('request.preview', { url: MATCHING_FIXTURE_URLS.apple });
@@ -132,10 +132,10 @@ test('two attendees and an organizer share one queue over HTTP; preview is read-
     assert.equal(dup.result.verdict.code, 'DUPLICATE_REQUEST');
     assert.equal((await bob.command('request.submit', { url: MATCHING_FIXTURE_URLS.apple })).error?.code, 'DUPLICATE_REQUEST');
 
-    // Admin removal: the owner sees the outcome (no refund); other attendees just see it leave the queue.
+    // Admin removal: the owner sees the outcome; other attendees just see it leave the queue.
     assert.ok((await admin.command('request.remove', { entryId: seenByAlice.requests[0]!.id })).ok);
     const removed = await aliceStream.until((s) => s.requests.some((r) => r.status === 'removed'));
-    assert.equal(removed.quota?.used, 1, 'not refunded');
+    assert.equal(removed.requests.find((r) => r.mine)?.status, 'removed');
     const bobAfter = await bobStream.until((s) => s.revision >= removed.revision);
     assert.equal(bobAfter.requests.length, 0, 'removed entries leave everyone else’s queue; only the owner keeps seeing the outcome');
     for (const s of [aliceStream, bobStream]) {

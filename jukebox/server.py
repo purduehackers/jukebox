@@ -100,6 +100,51 @@ def search_candidates(query):
         RESOLVES.release()
 
 
+def extract_playlist_source(source, limit=50):
+    from .media import validate_playlist_source
+    canonical = validate_playlist_source(source)
+    if limit is None:
+        limit = 50
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError('limit must be a positive integer')
+    clamped_limit = min(limit, 50)
+    provider = 'SoundCloud' if canonical.startswith('https://soundcloud.com/') else 'YouTube'
+    if not RESOLVES.acquire(blocking=False):
+        raise ResolveBusy('Metadata search/resolve limit reached')
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, '-m', 'jukebox.playlist', canonical, str(clamped_limit)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        )
+        try:
+            out, err = proc.communicate(timeout=45)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL); proc.communicate()
+            raise ResolveUnavailable(f'{provider} playlist extract timed out')
+        if proc.returncode:
+            message = f'{provider} playlist extract failed; try again later'
+            for line in reversed(err.decode(errors='replace').splitlines()):
+                try:
+                    detail = json.loads(line).get('error')
+                    if isinstance(detail, str):
+                        message = re.sub(r'https?://\S+', '[provider URL omitted]', detail)[:600]
+                        break
+                except (ValueError, AttributeError):
+                    continue
+            raise ResolveUnavailable(message)
+        return json.loads(out)
+    except (ResolveUnavailable, ValueError):
+        raise
+    except Exception as exc:
+        raise ResolveUnavailable('Playlist extract subprocess failed') from exc
+    finally:
+        if proc is not None:
+            try: os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+        RESOLVES.release()
+
+
 class ResolveBusy(Exception): pass
 class ResolveUnavailable(Exception): pass
 
@@ -165,7 +210,7 @@ def make_server(store, port=8971):
                 path = urlsplit(self.path).path
                 if path == '/api/status':
                     self.reply(200, {**store.listing(), 'player': store.player(),
-                                     'capabilities': {'candidateSearch': 1},
+                                     'capabilities': {'candidateSearch': 1, 'playlistExtract': 1},
                                      'limits': {'cacheBytes': store.max_bytes, 'jobSeconds': store.job_seconds,
                                                 'assetBytes': 256*1024*1024, 'admittedJobs': 4}})
                 elif re.fullmatch(r'/api/jobs/[a-f0-9-]{36}', path):
@@ -242,6 +287,11 @@ def make_server(store, port=8971):
                     except (ValueError, TypeError) as exc: self.reply(400, {'error':str(exc),'retryable':False})
                 elif path == '/api/search':
                     try: self.reply(200, {'candidates': search_candidates(body.get('query'))})
+                    except ResolveBusy as exc: self.reply(503, {'error':str(exc),'retryable':True})
+                    except ResolveUnavailable as exc: self.reply(503, {'error':str(exc),'retryable':True})
+                    except (ValueError, TypeError) as exc: self.reply(400, {'error':str(exc),'retryable':False})
+                elif path == '/api/playlist':
+                    try: self.reply(200, extract_playlist_source(body.get('source'), body.get('limit', 50)))
                     except ResolveBusy as exc: self.reply(503, {'error':str(exc),'retryable':True})
                     except ResolveUnavailable as exc: self.reply(503, {'error':str(exc),'retryable':True})
                     except (ValueError, TypeError) as exc: self.reply(400, {'error':str(exc),'retryable':False})

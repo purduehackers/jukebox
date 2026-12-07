@@ -1,6 +1,6 @@
 import { LookupCache, timedLookup } from './lookup-cache.ts';
-import type { MediaPurpose, ResolvedSource, SourceRef } from '../contract/types.ts';
-import { PortError, type SourcePort } from '../core/ports.ts';
+import type { MediaPurpose, PlaylistRef, ResolvedSource, SourceRef } from '../contract/types.ts';
+import { PortError, type PlaylistResolution, type SourcePort } from '../core/ports.ts';
 import { canonicalizeUrl } from '../core/sources.ts';
 import {
   candidateMatchesTitleArtist, channelTier, detectMarkers, durationMatches,
@@ -35,6 +35,73 @@ export class MatchingSource implements SourcePort {
     try {
       const track = await timedLookup('catalog', () => this.catalog.lookup(ref));
       if (!track) throw new PortError('SOURCE_UNAVAILABLE', "That track isn't in the catalog");
+      return await this.matchCatalogTrack(track, ref, purpose);
+    } catch (error) {
+      if (error instanceof PortError) throw error;
+      throw new PortError('SOURCE_UNAVAILABLE', 'Matching is temporarily unavailable', true);
+    }
+  }
+
+  async resolvePlaylist(ref: PlaylistRef, purpose: MediaPurpose, limit: number): Promise<PlaylistResolution> {
+    if (ref.provider === 'youtube' || ref.provider === 'soundcloud') {
+      if (!this.inner.resolvePlaylist) {
+        throw new PortError('SOURCE_UNSUPPORTED', 'Playlist import is not supported by this source');
+      }
+      return this.inner.resolvePlaylist(ref, purpose, limit);
+    }
+    if (!this.catalog.lookupPlaylist) {
+      throw new PortError('SOURCE_UNSUPPORTED', 'Playlist import is not supported by this catalog');
+    }
+    const playlist = await timedLookup('catalog', () => this.catalog.lookupPlaylist!(ref, limit));
+    if (!playlist) {
+      throw new PortError('SOURCE_UNAVAILABLE', 'That playlist or album could not be found');
+    }
+    const items: ResolvedSource[] = [];
+    const errors: string[] = [];
+    let failed = 0;
+    for (const track of playlist.tracks) {
+      const trackUrl = track.provider === 'spotify'
+        ? `https://open.spotify.com/track/${track.itemId}`
+        : track.provider === 'deezer'
+          ? `https://www.deezer.com/track/${track.itemId}`
+          : `https://music.apple.com/song/${track.itemId}`;
+      let trackRef: SourceRef;
+      try {
+        trackRef = canonicalizeUrl(trackUrl);
+      } catch {
+        failed++;
+        continue;
+      }
+      if (purpose === 'request' && track.durationMs !== null && track.durationMs >= 360000) {
+        failed++;
+        if (errors.length < 5) errors.push(`${track.title}: exceeds 6 minute request limit`);
+        continue;
+      }
+      try {
+        const resolved = await this.cache.get(`${purpose}:${trackRef.canonicalUrl}`, () => this.matchCatalogTrack(track, trackRef, purpose));
+        items.push(resolved);
+      } catch (error) {
+        if (error instanceof PortError && (error.details?.kind === 'worker_unavailable' || error.details?.kind === 'catalog_configuration')) {
+          throw error;
+        }
+        failed++;
+        if (errors.length < 5) {
+          errors.push(`${track.title}: ${error instanceof Error ? error.message : 'no match found'}`);
+        }
+      }
+    }
+    return {
+      title: playlist.title,
+      totalCount: playlist.totalCount,
+      truncated: playlist.truncated,
+      items,
+      failed,
+      errors,
+    };
+  }
+
+  private async matchCatalogTrack(track: CatalogTrack, ref: SourceRef, purpose: MediaPurpose): Promise<ResolvedSource> {
+    try {
       if (track.durationMs === null || track.durationMs <= 0) {
         throw this.failure(track, [], 'no_match', 'The catalog has no usable duration, so no confident match is possible. Paste a YouTube link.');
       }

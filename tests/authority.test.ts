@@ -138,7 +138,7 @@ test('restart preserves queues, checkpoints, and command replay; due transitions
   assert.equal(after.schedule.periodStartedAt, before.schedule.periodStartedAt);
   const replay = await h.cmd(h.alice, 'request.submit', { url: URLS.r1 }, { commandId: '11111111-2222-4333-8444-555555555555' });
   assert.equal(replay.replayed, true);
-  assert.equal(h.snap(h.alice).quota?.used, 1);
+  assert.equal(h.snap(h.alice).requests.filter((r) => r.mine).length, 1);
   // Service down across the due time: the first reconcile after restart performs the turn.
   h.svc.close();
   h.clock.advance(10 * MIN);

@@ -1,7 +1,7 @@
-import type { AssetDescriptor, MediaPurpose, ResolvedSource, SourceRef } from '../contract/types.ts';
+import type { AssetDescriptor, MediaPurpose, PlaylistRef, ResolvedSource, SourceRef } from '../contract/types.ts';
 import { canonicalizeUrl } from '../core/sources.ts';
 import { PortError } from '../core/ports.ts';
-import type { JobState, MediaPort, SourcePort } from '../core/ports.ts';
+import type { JobState, MediaPort, PlaylistResolution, SourcePort } from '../core/ports.ts';
 
 import { normalizeText, type Candidate, type CandidateSearchPort, type CatalogTrack } from './matching-core.ts';
 
@@ -70,6 +70,79 @@ export class WorkerAdapter implements SourcePort, MediaPort, CandidateSearchPort
     this.metadata.set(cacheKey, { until: Date.now() + 60000, value: resolved });
     return structuredClone(resolved);
   }
+  async resolvePlaylist(ref: PlaylistRef, purpose: MediaPurpose, limit: number): Promise<PlaylistResolution> {
+    if (ref.provider !== 'youtube' && ref.provider !== 'soundcloud') {
+      throw new PortError('SOURCE_UNSUPPORTED', 'Catalog playlist links must use the configured matching source');
+    }
+    let response: Response, body: any;
+    try {
+      ({ response, body } = await this.json('/api/playlist', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ source: ref.canonicalUrl, limit }),
+      }, Math.max(this.resolveTimeoutMs, 60_000)));
+    } catch {
+      throw new PortError('SOURCE_UNAVAILABLE', 'The local audio worker is unreachable or timed out. Start scripts/run-local and check --worker / JUKEBOX_WORKER_URL.', true, { kind: 'worker_unavailable' });
+    }
+    if (response.status === 404) {
+      throw new PortError('SOURCE_UNAVAILABLE', 'The audio worker does not support playlist import. Restart the audio worker from the current checkout.', false, { kind: 'worker_unavailable' });
+    }
+    if (!response.ok) throw this.workerError(body, response.status);
+    const items: ResolvedSource[] = [];
+    const errors: string[] = [];
+    let failed = typeof body.skippedUnavailable === 'number' && body.skippedUnavailable > 0 ? body.skippedUnavailable : 0;
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    for (const item of rawItems) {
+      let itemRef: SourceRef;
+      try {
+        itemRef = canonicalizeUrl(item?.url);
+      } catch {
+        failed++;
+        continue;
+      }
+      const durationSec = item?.durationSec;
+      const recordingKey = item?.recordingKey;
+      if (typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0 && typeof recordingKey === 'string' && recordingKey) {
+        if ((purpose === 'request' && durationSec >= 360) || (purpose === 'master' && durationSec > 4 * 3600)) {
+          failed++;
+          if (errors.length < 5) {
+            errors.push(`${typeof item.title === 'string' ? item.title : itemRef.itemId}: exceeds ${purpose === 'request' ? '6 minute request' : '4 hour master'} limit`);
+          }
+          continue;
+        }
+        let artworkUrl: string | undefined;
+        if (typeof item.thumbnail === 'string') {
+          try {
+            const parsed = new URL(item.thumbnail);
+            if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password) {
+              artworkUrl = item.thumbnail;
+            }
+          } catch {
+            // ignore bad thumbnail URL on playlist items
+          }
+        }
+        items.push({
+          ref: itemRef,
+          title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : itemRef.itemId,
+          artist: typeof item.artist === 'string' && item.artist.trim() ? item.artist.trim() : null,
+          durationSec,
+          recordingKey,
+          ...(artworkUrl ? { artworkUrl } : {}),
+          selection: { source: itemRef.canonicalUrl },
+        });
+      } else {
+        try {
+          items.push(await this.resolve(itemRef, purpose));
+        } catch (error) {
+          failed++;
+          if (errors.length < 5) errors.push(error instanceof Error ? error.message : 'Track unavailable');
+        }
+      }
+    }
+    const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : null;
+    const totalCount = typeof body.totalCount === 'number' && Number.isInteger(body.totalCount) ? body.totalCount : rawItems.length;
+    return { title, totalCount, truncated: body.truncated === true, items, failed, errors };
+  }
   async search(track: CatalogTrack): Promise<Candidate[]> {
     const cacheKey = JSON.stringify([normalizeText(track.title), track.artists.map(normalizeText), track.durationMs]);
     const cached = this.searches.get(cacheKey);
@@ -98,6 +171,9 @@ export class WorkerAdapter implements SourcePort, MediaPort, CandidateSearchPort
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ source: selection.source, kind: purpose }),
       }, this.requestTimeoutMs);
+      if (response.status === 409) {
+        throw new PortError('SOURCE_UNAVAILABLE', typeof body.error === 'string' ? body.error : 'Worker preparation backlog full', true, { kind: 'worker_busy' });
+      }
       if (!response.ok) {
         throw new PortError('SOURCE_UNAVAILABLE', typeof body.error === 'string' ? body.error : `Worker prepare failed (${response.status})`, body.retryable === true || response.status >= 500);
       }

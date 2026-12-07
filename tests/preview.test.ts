@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { PortError } from '../src/core/ports.ts';
 import { URLS, harness, submit } from './helpers.ts';
 
-test('preview resolves without reserving allowance, changing the queue, or bumping the revision', async () => {
+test('preview resolves without changing the queue or bumping the revision', async () => {
   const h = harness();
   await h.startNight();
   const revision = h.svc.revision();
@@ -13,10 +13,8 @@ test('preview resolves without reserving allowance, changing the queue, or bumpi
   assert.deepEqual(result.verdict, { accepted: true });
   assert.equal(result.source.title, 'Request One');
   assert.equal(result.source.canonicalUrl, 'https://www.youtube.com/watch?v=REQreqreq01');
-  assert.deepEqual(result.quota, { used: 0, limit: 3, remaining: 3 });
   assert.equal(h.svc.revision(), revision);
   assert.equal((h.svc.db.prepare('select count(*) as n from commands').get() as { n: number }).n, commands, 'previews are not stored');
-  assert.equal(h.snap(h.alice).quota?.used, 0);
   assert.equal(h.snap(h.alice).requests.length, 0);
 });
 
@@ -35,7 +33,8 @@ test('preview reports duration and duplicate rejections as a verdict, and mirror
   await h.fails('SOURCE_UNAVAILABLE', h.alice, 'request.preview', { url: 'https://youtu.be/NOTinCATALG' });
   await h.fails('UNAUTHENTICATED', { kind: 'public' }, 'request.preview', { url: URLS.r1 });
   for (const url of [URLS.r2, URLS.r3, URLS.almost]) assert.ok((await submit(h, h.alice, url)).ok);
-  await h.fails('QUOTA_EXCEEDED', h.alice, 'request.preview', { url: URLS.r4 });
+  const fourth = await h.ok(h.alice, 'request.preview', { url: URLS.r4 });
+  assert.deepEqual(fourth.verdict, { accepted: true });
   await h.ok(h.admin, 'night.close', {});
   await h.fails('NIGHT_CLOSED', h.bob, 'request.preview', { url: URLS.r4 });
 });
@@ -62,7 +61,7 @@ test('submit with expectRecordingKey refuses a link that now resolves to another
   const seen = await h.ok(h.alice, 'request.preview', { url: URLS.r1 });
   h.source.add(URLS.r1, { title: 'Request One (Live)', durationSec: 190, recordingKey: 'youtube:other-version' });
   await h.fails('GUARD_MISMATCH', h.alice, 'request.submit', { url: URLS.r1, expectRecordingKey: seen.source.recordingKey });
-  assert.equal(h.snap(h.alice).quota?.used, 0);
+  assert.equal(h.snap(h.alice).requests.length, 0);
   const again = await h.ok(h.alice, 'request.preview', { url: URLS.r1 });
   assert.ok((await h.cmd(h.alice, 'request.submit', { url: URLS.r1, expectRecordingKey: again.source.recordingKey })).ok);
 });

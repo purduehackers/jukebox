@@ -159,8 +159,10 @@ with the same named volume and environment. Record source commit and image diges
 for each release. Restore both data directories and matching code/image if rolling
 back across an incompatible migration; code rollback alone is insufficient.
 The runtime rewrite itself adds no schema migration; later features append
-migrations 5 (username bans), 6 (request-timer pause timestamp) and 7
-(request-quota toggle `quota_enabled`); current schema is 7. Back up before
+migrations 5 (username bans), 6 (request-timer pause timestamp), 7
+(legacy request-quota toggle `quota_enabled`), 8 (visualizer mode/preset state),
+and 9 (round-robin ordering `turn_seq`, `manual_order`, `request_turn_seq`);
+current schema is 9. Back up before
 upgrading, and restore compatible data when rolling back to code that only
 understands an older schema. The new authority lock is a separate
 `state.sqlite3.authority-lock` SQLite file; the OS releases it after a crash.
@@ -185,7 +187,7 @@ The build-context allowlist excludes local secrets and saved state.
   sleep/wake, repeated nights and emergency stop. Buffered audio can continue
   during a control outage, so keep a physical/local stop method.
 - Replace/restart the container with the same volume, restore a backup in isolated
-  storage, and confirm queues, quotas, sessions, checkpoints and worker assets.
+  storage, and confirm queues, sessions, checkpoints and worker assets.
 
 
 ### Audio cache capacity

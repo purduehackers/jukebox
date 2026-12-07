@@ -39,20 +39,24 @@ def format_for(provider):
     return SOUNDCLOUD_FORMAT if provider == 'soundcloud' else FORMAT
 
 
-def validate_source(source):
+def _validate_https_url(source, empty_msg):
     if not isinstance(source, str) or len(source) > 2048:
-        raise ValueError('Use a single YouTube or SoundCloud recording link')
+        raise ValueError(empty_msg)
     source = source.strip()
-    if source in FIXTURES:
-        return source
     if re.search(r'(?:^|/)(?:\.|%2e){1,2}(?:/|[?#]|$)', source, re.I) or re.search(r'[\\\x00-\x20\x7f]', source) or re.match(r'https://[^/]*:', source):
         raise ValueError('Use a plain HTTPS link without a port')
     p = urlsplit(source)
     if p.scheme != 'https' or p.username or p.password or p.port or not p.hostname:
-        raise ValueError('Only HTTPS YouTube or SoundCloud recording links are supported')
+        raise ValueError('Only HTTPS YouTube or SoundCloud links are supported')
     if re.match(r'https://([^/?#]+)', source, re.I).group(1).lower() != p.hostname:
         raise ValueError('Use a plain provider hostname')
-    host = p.hostname
+    return source, p, p.hostname
+
+
+def validate_source(source):
+    if isinstance(source, str) and source.strip() in FIXTURES:
+        return source.strip()
+    _source, p, host = _validate_https_url(source, 'Use a single YouTube or SoundCloud recording link')
     if host == 'on.soundcloud.com':
         raise ValueError('Shortened SoundCloud links are not supported; open the link and paste the full soundcloud.com track URL')
     if host in ('soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com'):
@@ -93,6 +97,31 @@ def validate_source(source):
     # Only this canonical URL crosses the process/provider boundary. Context never
     # affects duration or playback: full recording, starting at position zero.
     return 'https://www.youtube.com/watch?v=' + item
+
+
+def validate_playlist_source(source):
+    _source, p, host = _validate_https_url(source, 'Use a YouTube or SoundCloud playlist link')
+    if host in ('soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com'):
+        trimmed = p.path[:-1] if len(p.path) > 1 and p.path.endswith('/') else p.path
+        segments = trimmed.split('/')[1:]
+        if len(segments) in (3, 4) and segments[1].lower() == 'sets':
+            artist, slug = segments[0], segments[2]
+            token = segments[3] if len(segments) == 4 else None
+            if (re.fullmatch(r'[A-Za-z0-9_-]{1,100}', artist)
+                    and re.fullmatch(r'[A-Za-z0-9_-]{1,200}', slug)
+                    and artist.lower() not in SOUNDCLOUD_RESERVED_FIRST
+                    and (token is None or re.fullmatch(r's-[A-Za-z0-9_-]{4,64}', token))):
+                base = f'{artist.lower()}/sets/{slug.lower()}'
+                item = f'{base}/{token}' if token else base
+                return 'https://soundcloud.com/' + item
+        raise ValueError('Invalid SoundCloud playlist link; use a soundcloud.com/<artist>/sets/<playlist> URL')
+    if host in ('youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com') and p.path == '/playlist':
+        q = parse_qs(p.query, keep_blank_values=True)
+        list_id = q.get('list', [''])[0]
+        if not re.fullmatch(r'[A-Za-z0-9_-]{2,128}', list_id):
+            raise ValueError('Invalid YouTube playlist ID')
+        return 'https://www.youtube.com/playlist?list=' + list_id
+    raise ValueError('Only HTTPS YouTube or SoundCloud playlist links are supported')
 
 
 def duration_ok(duration, kind):

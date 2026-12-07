@@ -13,7 +13,7 @@ for scraping. It exports only aggregate counts, without identities or song URLs.
 - `jukebox_songs_submitted_total{queue="request|master",source="youtube|soundcloud|spotify|apple_music|deezer|fixture"}`:
   accepted additions over the lifetime of the database. Counts the submitted
   provider, rather than the matched playback provider. Retries of the same command
-  do not increment it; rejected submissions do not count. Removal, failure, refund
+  do not increment it; rejected submissions do not count. Removal, failure,
   and ending a night do not decrement it.
 
 Queue metrics read retained authoritative SQLite entries in one query; no migration
